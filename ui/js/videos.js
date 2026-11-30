@@ -103,7 +103,8 @@ export function videoTitle({ hero, kind, when, player, matchId }) {
 
 /** 一个视频一张卡片（2026-11-25 起高光视频页是一整片网格，不再按比赛分块）：
  *  缩略图（点了在应用里播放）：左上内容、右上模式、右下时长，录像删了左下「录像已删除」。
- *  下面两行：英雄名（白）和比赛 ID（灰）；玩家名（灰）（这一块点了去比赛页、选好这个英雄），右边「在文件夹中显示」和删除。
+ *  下面两行四角对齐（2026-12-01 用户选的 ⑥）：左上英雄名（白）、右上比赛 ID（灰）；左下玩家名（灰）、右下「在文件夹中显示」和删除。
+ *  这一块点了去比赛页、选好这个英雄。
  *  不用「·」分隔（2026-11-25 用户定）。
  *  2026-11-25 用户要去掉的：玩家名后面的段数和本机账号的「你」；录制时间（放在比赛 ID 后面像是比赛时间，有歧义）。
  *  页面照旧按录制时间排，最近的在前 */
@@ -136,20 +137,23 @@ function videoCard(v, nav) {
       alert(e.message);
     }
   };
-  // 缩略图下面（2026-11-25 用户选的 B，2026-12-01 改成 ④）：第一行英雄名，比赛 ID 灰色紧跟在后面；第二行只有玩家名。
-  // 原来第二行是玩家名 + 比赛 ID，右边还有模式标签，玩家名只剩两三个字的地方（1100 宽时「辣酒煮雞子」都显示不全）。
-  // 现在玩家名独占一行，实在放不下才截断加省略号（1100 宽时约 14 个中文字）。
-  // 整块点了去比赛页，悬停时整块铺浅底；按钮照旧单独点
+  // 缩略图下面：头像跨两行，右边一个 2×2 的格子（2026-12-01 用户选的 ⑥「四角对齐」）。
+  // 原来第二行是玩家名 + 比赛 ID，右边还有模式标签，玩家名只剩两三个字的地方（1100 宽时「辣酒煮雞子」都显示不全）；
+  // 试过比赛 ID 紧跟英雄名、第二行只放玩家名（④），名字短时第二行右边空一大截。
+  // 现在玩家名放不下才截断加省略号（1100 宽时约 14 个中文字）。
+  // 整块点了去比赛页（键盘回车、空格也行），悬停时整块铺浅底；按钮照旧单独点。
+  // 原来英雄那块是个 <button>，按钮放进第二行以后不能再套在 <button> 里，改成整块可聚焦
   const open = () => nav.openMatch(m.match_id, { from: "videos", player: p.player });
   return el("div", { class: "vid" }, th,
-    el("div", { class: "info", onclick: (e) => { if (!e.target.closest(".acts")) open(); } },
-      el("button", { type: "button", class: "open" },
-        heroIcon(p.hero),
-        el("span", { class: "text" },
-          el("span", { class: "t" }, heroName(p.hero), el("span", { class: "mid" }, String(m.match_id))),
-          p.player_name ? el("span", { class: "name", title: p.player_name }, p.player_name) : null,
-        ),
-      ),
+    el("div", {
+      class: "info", role: "link", tabindex: 0,
+      onclick: (e) => { if (!e.target.closest(".acts")) open(); },
+      onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); open(); } },
+    },
+      heroIcon(p.hero),
+      el("span", { class: "t" }, heroName(p.hero)),
+      el("span", { class: "mid" }, String(m.match_id)),
+      el("span", { class: "name", title: p.player_name || null }, p.player_name),
       el("span", { class: "acts" },
         file.exists ? revealButton(file.path) : null,
         iconButton(TRASH_ICON, { class: "reveal del", title: t("videos.deleteOne.button"), onclick: remove })),
