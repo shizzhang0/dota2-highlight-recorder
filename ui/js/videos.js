@@ -102,8 +102,9 @@ export function videoTitle({ hero, kind, when, player, matchId }) {
 }
 
 /** 一个视频一张卡片（2026-11-25 起高光视频页是一整片网格，不再按比赛分块）：
- *  缩略图（点了在应用里播放，右下角时长、左上角场景标签），下面两行：英雄（白）+ 内容（金）；玩家名、比赛 ID、模式标签
- *  （这一块点了去比赛页、选好这个英雄），右边「在文件夹中显示」和删除。不用「·」分隔（2026-11-25 用户定）。
+ *  缩略图（点了在应用里播放）：左上内容、右上模式、右下时长，录像删了左下「录像已删除」。
+ *  下面两行：英雄名（白）和比赛 ID（灰）；玩家名（灰）（这一块点了去比赛页、选好这个英雄），右边「在文件夹中显示」和删除。
+ *  不用「·」分隔（2026-11-25 用户定）。
  *  2026-11-25 用户要去掉的：玩家名后面的段数和本机账号的「你」；录制时间（放在比赛 ID 后面像是比赛时间，有歧义）。
  *  页面照旧按录制时间排，最近的在前 */
 function videoCard(v, nav) {
@@ -117,6 +118,8 @@ function videoCard(v, nav) {
     m.replay ? null : el("span", { class: "mid replay-gone" }, t("videos.replayGone")),
     // 左上角：视频内容（击杀集锦、三杀 16:40），金色，和片头上的视频类型一个颜色（2026-11-25 用户选的 B）；老的单段还有场景标签
     el("div", { class: "tags" }, el("span", { class: "kind-tag" }, [v.kind, v.when].filter(Boolean).join(" ")), v.clip ? sceneTags(v.clip) : null),
+    // 右上角：模式标签（2026-12-01 从下面挪上来，给玩家名腾地方）
+    el("div", { class: "corner-mode" }, modeTag(m.game_mode)),
   );
   if (file.exists) {
     loadThumb(img, file.path);
@@ -133,8 +136,9 @@ function videoCard(v, nav) {
       alert(e.message);
     }
   };
-  // 缩略图下面（2026-11-25 用户从四种写法里选的 B）：第一行英雄名；第二行玩家名、比赛 ID（灰）；右边模式标签、文件夹、删除。
-  // 第一行只有英雄名，第二行没有要对齐的东西。玩家名有多少地方用多少，实在放不下才截断加省略号（2026-12-01 起不再限 8 个字），比赛 ID 不截断。
+  // 缩略图下面（2026-11-25 用户选的 B，2026-12-01 改成 ④）：第一行英雄名，比赛 ID 灰色紧跟在后面；第二行只有玩家名。
+  // 原来第二行是玩家名 + 比赛 ID，右边还有模式标签，玩家名只剩两三个字的地方（1100 宽时「辣酒煮雞子」都显示不全）。
+  // 现在玩家名独占一行，实在放不下才截断加省略号（1100 宽时约 14 个中文字）。
   // 整块点了去比赛页，悬停时整块铺浅底；按钮照旧单独点
   const open = () => nav.openMatch(m.match_id, { from: "videos", player: p.player });
   return el("div", { class: "vid" }, th,
@@ -142,13 +146,10 @@ function videoCard(v, nav) {
       el("button", { type: "button", class: "open" },
         heroIcon(p.hero),
         el("span", { class: "text" },
-          el("span", { class: "t" }, heroName(p.hero)),
-          el("span", { class: "who" },
-            p.player_name ? el("span", { class: "name", title: p.player_name }, p.player_name) : null,
-            el("span", { class: "mid" }, String(m.match_id))),
+          el("span", { class: "t" }, heroName(p.hero), el("span", { class: "mid" }, String(m.match_id))),
+          p.player_name ? el("span", { class: "name", title: p.player_name }, p.player_name) : null,
         ),
       ),
-      modeTag(m.game_mode),
       el("span", { class: "acts" },
         file.exists ? revealButton(file.path) : null,
         iconButton(TRASH_ICON, { class: "reveal del", title: t("videos.deleteOne.button"), onclick: remove })),

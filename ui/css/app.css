@@ -495,6 +495,12 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .vid .th .kind-tag { font: 600 13px/22px "Microsoft YaHei UI", "Segoe UI", sans-serif; padding: 0 9px; border-radius: 3px; background: rgba(0, 0, 0, .72); color: #f0c35a; border-left: 3px solid #f0c35a; white-space: nowrap; }
 .vid .th .tags { position: absolute; top: 6px; left: 6px; display: flex; flex-wrap: wrap; gap: 4px; max-width: calc(100% - 12px); }
 .vid .th .tags .scene { background: rgba(0, 0, 0, .65); }
+/* 右上角模式标签：底色加深，压在画面上也看得清 */
+.vid .th .corner-mode { position: absolute; top: 6px; right: 6px; }
+.vid .th .corner-mode:empty { display: none; }
+.vid .th .corner-mode .mode { background: rgba(0, 0, 0, .72); }
+.vid .th .corner-mode .mode.turbo { background: rgba(42, 32, 20, .92); }
+.vid .th .corner-mode .mode.all-pick { background: rgba(20, 31, 43, .92); }
 .vid .th .gone { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
 /* 缩略图下面两行加右边两个按钮；整块点了去比赛页，悬停时整块铺浅底，鼠标在文件夹、删除上时不铺（2026-11-25 用户要的） */
 .vid .info { display: flex; align-items: center; gap: 8px; margin: 4px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
@@ -506,11 +512,9 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .vid .open .text { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .vid .open .text > span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .vid .open .t { font: 600 15px var(--num); }
-/* 第二行：玩家名有多少地方用多少（2026-12-01 用户：原来最宽 8 个字，长名字显示不全），实在放不下才省略号；比赛 ID 不缩 */
-.vid .open .who { display: flex; gap: 12px; min-width: 0; color: var(--muted); font-size: 13px; white-space: nowrap; }
-.vid .open .who .name { flex: 0 1 auto; min-width: 1.5em; overflow: hidden; text-overflow: ellipsis; }
-.vid .open .who .mid { flex: none; font-family: var(--num); }
-.vid .info > .mode { flex: none; }
+/* 第一行英雄名后面灰色的比赛 ID；第二行玩家名独占，放不下才省略号 */
+.vid .open .t .mid { margin-left: 12px; color: var(--muted); font: 400 13px var(--num); }
+.vid .open .name { color: var(--muted); font-size: 13px; }
 .vid .reveal { display: inline-flex; border: 0; background: none; color: var(--muted); padding: 3px; border-radius: 4px; }
 .vid .reveal:hover { color: var(--text); background: none; }
 .vid .acts { display: inline-flex; gap: 2px; flex: none; }
