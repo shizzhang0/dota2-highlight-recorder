@@ -279,7 +279,9 @@ export async function showMatch(view, matchId, opts) {
     for (let m = 0; m * 60 <= total; m += 10) ticks.append(el("span", { style: `left:${pct(m * 60)}` }, `${m}:00`));
     line.append(ticks);
     // 颜色说明只写这场实际出现的类别
-    const colors = ["kill", "assist"].filter((k) => clips.some((c) => c.kind === k)).map((k) => t(`match.legend.${k}`)).join(t("match.legend.sep"));
+    const joined = ["kill", "assist"].filter((k) => clips.some((c) => c.kind === k)).map((k) => t(`match.legend.${k}`)).join(t("match.legend.sep"));
+    // 跟在句号后面，英文首字母要大写（「. Red is a kill」），中文不受影响
+    const colors = joined.charAt(0).toUpperCase() + joined.slice(1);
     highlight.replaceChildren(
       // 英雄名在前、亮，玩家名灰色跟在后面，不写「的高光」（2026-11-25 统一英雄名和玩家名的样式，原来「亚巴顿 · 姜明子 的高光」）
       el("h2", { class: "hero-head" }, heroName(p.hero), p.name ? dim(p.name) : null),
@@ -300,7 +302,7 @@ export async function showMatch(view, matchId, opts) {
       const est = clips.filter((c) => used.has(c.index)).reduce((a, c) => a + c.estimated_secs, 0);
       summary.textContent = n ? t("match.genSummary", { n, clips: used.size, minutes: (est / 60).toFixed(1) }) : t("match.genNone");
       compileLabel.hidden = true;
-      recordBtn.textContent = n ? t("match.generate", { n }) : t("match.generateNone");
+      recordBtn.textContent = n ? t(n === 1 ? "match.generateOne" : "match.generate", { n }) : t("match.generateNone");
       recordBtn.disabled = n === 0;
       return;
     }
@@ -463,7 +465,7 @@ export async function showMatch(view, matchId, opts) {
     anchor.value = settings.rules.anchor;
     anchor.addEventListener("change", () => { settings.rules.anchor = anchor.value; persist(); replan(); });
     rulesBox.replaceChildren(
-      el("label", {}, t("rules.anchor"), anchor),
+      el("label", { class: "wide" }, t("rules.anchor"), anchor),
       num("damage_gap", 0.5), num("max_lead"), num("post", 0.5), num("merge_gap"), num("keep_gap"),
       el("div", {}, el("button", {
         type: "button",

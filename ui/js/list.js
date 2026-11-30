@@ -356,7 +356,8 @@ export async function showHome(view, dialog, { openMatch }) {
             modeTag(r.game_mode),
             el("span", { class: "stats" }, r.duration == null ? "—" : clock(r.duration))),
           el("div", { class: "line" },
-            el("span", { class: "hero" }, mine ? heroName(r.my_hero) : r.error ? el("span", { class: "error", title: r.error }, t("list.unreadable")) : t("home.notMe"),
+            // 英雄名单独一层，放不下就省略号；战绩、MVP 不缩，右边日期不会被压住（2026-12-01：英文英雄名长，MVP 压到了日期上）
+            el("span", { class: "hero" }, el("span", { class: "hn" }, mine ? heroName(r.my_hero) : r.error ? el("span", { class: "error", title: r.error }, t("list.unreadable")) : t("home.notMe")),
               kda ? el("span", { class: "kda", title: t("home.kda") }, kda) : null,
               mine ? awardTag(r.my_award) : null),
             el("span", { class: "stats" }, r.start_time ? date(r.start_time) : "")),

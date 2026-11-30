@@ -192,6 +192,8 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 details.rules summary { cursor: pointer; color: var(--muted); }
 .rules-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px 20px; margin-top: 12px; }
 .rules-grid label { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+/* 「开打时间看谁的伤害」带下拉框，占一整行、标签和下拉框挨着（2026-12-01：英文标签长，原来挤成 4 行） */
+.rules-grid label.wide { grid-column: 1 / -1; justify-content: flex-start; }
 
 /* 底部操作栏，放在底座（.footer-dock）里 */
 .footer-bar {
@@ -350,6 +352,8 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .match-card .line .stats { margin-left: auto; }
 .match-card .id { font: 600 16px var(--num); letter-spacing: .3px; }
 .match-card .hero { display: flex; align-items: center; gap: 10px; min-width: 0; white-space: nowrap; color: var(--muted); font-size: 13px; }
+.match-card .hero .hn { min-width: 2em; overflow: hidden; text-overflow: ellipsis; }
+.match-card .hero .kda, .match-card .hero .award, .match-card .line .stats { flex: none; }
 .match-card .stats { color: var(--muted); font: 13px var(--num); white-space: nowrap; }
 /* 勾选框外的可点区域：右上角 44×44，点到也算勾选、不打开比赛（2026-11-20） */
 .match-card .pick-cell { position: absolute; top: 0; right: 0; width: 44px; height: 44px; display: grid; place-items: center; cursor: pointer; }
@@ -359,7 +363,7 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 
 /* 首页的列表看法：一行一场 */
 .match-rows { display: grid; gap: 4px; }
-.match-row { user-select: none; display: grid; grid-template-columns: 28px 130px 96px minmax(0, 1fr) 90px 56px 40px 64px 110px 96px; align-items: center; gap: 12px; padding: 8px 12px 8px 44px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); cursor: pointer; }
+.match-row { user-select: none; display: grid; grid-template-columns: 28px 130px 96px minmax(0, 1fr) 90px 84px 40px 64px 110px 96px; align-items: center; gap: 12px; padding: 8px 12px 8px 44px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); cursor: pointer; }
 .match-row:hover { border-color: var(--line-hover); }
 .match-row.picked { border-color: var(--accent); }
 /* 列表里勾选框外的可点区域：行最左边 44px 整条、整行高，看不出来，框还在原来的位置（2026-11-20：框只有 16px，点偏一点就打开了比赛；

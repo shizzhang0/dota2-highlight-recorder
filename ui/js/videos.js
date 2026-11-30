@@ -126,8 +126,8 @@ function videoCard(v, nav) {
     loadThumb(img, file.path);
     th.addEventListener("click", () => play(file.path, videoTitle({ hero: p.hero, kind: v.kind, when: v.when, player: p.player_name, matchId: m.match_id })));
   }
-  // 删除确认框里的名字：亚巴顿 击杀集锦（9103370970）
-  const plain = `${[heroName(p.hero), v.kind, v.when].filter(Boolean).join(" ")}（${m.match_id}）`;
+  // 删除确认框里的名字：亚巴顿 击杀集锦（9103370970）；英文用半角括号（2026-12-01）
+  const plain = t("videos.nameInMatch", { name: [heroName(p.hero), v.kind, v.when].filter(Boolean).join(" "), id: m.match_id });
   const remove = async () => {
     if (!(await askDelete(nav.dialog, t("videos.deleteOne.title"), t("videos.deleteOne.what", { name: plain })))) return;
     try {
