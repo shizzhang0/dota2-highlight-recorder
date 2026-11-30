@@ -506,9 +506,9 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .vid .open .text { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .vid .open .text > span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .vid .open .t { font: 600 15px var(--num); }
-/* 第二行：玩家名先缩（最宽 8 个字左右，省略号），比赛 ID 不缩 */
+/* 第二行：玩家名有多少地方用多少（2026-12-01 用户：原来最宽 8 个字，长名字显示不全），实在放不下才省略号；比赛 ID 不缩 */
 .vid .open .who { display: flex; gap: 12px; min-width: 0; color: var(--muted); font-size: 13px; white-space: nowrap; }
-.vid .open .who .name { flex: 0 1 auto; min-width: 1.5em; max-width: 8em; overflow: hidden; text-overflow: ellipsis; }
+.vid .open .who .name { flex: 0 1 auto; min-width: 1.5em; overflow: hidden; text-overflow: ellipsis; }
 .vid .open .who .mid { flex: none; font-family: var(--num); }
 .vid .info > .mode { flex: none; }
 .vid .reveal { display: inline-flex; border: 0; background: none; color: var(--muted); padding: 3px; border-radius: 4px; }
