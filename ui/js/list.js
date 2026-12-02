@@ -64,7 +64,7 @@ export async function showHome(view, dialog, { openMatch }) {
   const acctBox = el("div", { class: "acct" });
   const batchBtn = el("button", { type: "button", class: "danger", hidden: true });
   // 全选 / 全不选（2026-11-12 用户要的，批量删除用），放在工具栏最左边：全勾上了就变成「全不选」，和比赛页的片段一样
-  const allBtn = el("button", { type: "button", hidden: true });
+  const allBtn = el("button", { type: "button", class: "all-btn", hidden: true });
   let viewMode = savedView();
   const views = ["cards", "list"];
   const viewButtons = views.map((v) => el("button", { type: "button", role: "radio", onclick: () => setView(v) }, t(`home.view.${v}`)));
@@ -84,8 +84,10 @@ export async function showHome(view, dialog, { openMatch }) {
     el("div", { class: "row toolbar-row" },
       el("div", { class: "row", "data-keep-downloads": "" }, idInput, idBtn, idMsg),
       el("div", { class: "spacer" }),
-      allBtn,
+      // 「删除选中的 N 场」放在「全选」左边：右边是靠右排的，它出现时只往左边多占地方，「全选」不挪位置
+      // （2026-12-02 用户：点了全选，「全不选」位置变了，很怪）
       batchBtn,
+      allBtn,
       el("div", { class: "segmented", role: "radiogroup", "aria-label": t("home.view") }, viewButtons),
       refreshBtn,
     ),
