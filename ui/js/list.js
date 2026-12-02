@@ -78,11 +78,13 @@ export async function showHome(view, dialog, { openMatch }) {
   view.replaceChildren(
     // 标题旁不写「11 场」（2026-11-25 用户：放在账号切换旁边很怪，卡片一眼就看得到有几场）
     el("div", { class: "page-head" }, el("h1", {}, t("list.title")), acctBox),
-    // 点这一行（输入框、「打开比赛」）不收起下载列表
-    el("div", { class: "row", style: "margin-bottom:6px", "data-keep-downloads": "" }, idInput, idBtn, idMsg),
-    el("div", { class: "row", style: "margin:16px 0 12px" },
-      allBtn,
+    // 输入框和工具栏并成一行（2026-12-02 用户选的 A，原来分两行、左右各空一大块）：
+    // 左边输比赛 ID、「打开比赛」和提示，右边全选、删除选中的、卡片 / 列表、刷新。窗口窄了自己换行。
+    // 点输入框那一组（data-keep-downloads）不收起下载列表
+    el("div", { class: "row toolbar-row" },
+      el("div", { class: "row", "data-keep-downloads": "" }, idInput, idBtn, idMsg),
       el("div", { class: "spacer" }),
+      allBtn,
       batchBtn,
       el("div", { class: "segmented", role: "radiogroup", "aria-label": t("home.view") }, viewButtons),
       refreshBtn,

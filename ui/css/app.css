@@ -197,6 +197,8 @@ main { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; paddi
 .card .sub { color: var(--muted); font-size: 13px; margin: -8px 0 16px; }
 .num, .mono { font-family: var(--num); }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* 比赛录像页：输入框和工具栏一行，下面紧接着列表 */
+.toolbar-row { margin: 4px 0 12px; }
 .muted { color: var(--muted); }
 .error { color: var(--danger); }
 
