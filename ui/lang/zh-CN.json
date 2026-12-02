@@ -107,6 +107,7 @@
   "dl.state.saving": "保存中",
   "dl.state.done": "已下载",
   "dl.state.failed": "失败",
+  "dl.state.cancelled": "已取消",
   "dl.queued": "正在排队，最多同时下载 {n} 场，前面的任务完成后自动开始",
   "dl.doneText": "下载完成，已添加到比赛录像",
   "dl.open": "打开比赛",

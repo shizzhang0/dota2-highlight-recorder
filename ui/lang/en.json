@@ -107,6 +107,7 @@
   "dl.state.saving": "Saving",
   "dl.state.done": "Downloaded",
   "dl.state.failed": "Failed",
+  "dl.state.cancelled": "Cancelled",
   "dl.queued": "Queued. Up to {n} downloads run at the same time; this one starts automatically when one of them finishes",
   "dl.doneText": "Download complete. Added to Local replays",
   "dl.open": "Open match",
