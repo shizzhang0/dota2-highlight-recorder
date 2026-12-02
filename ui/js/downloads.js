@@ -184,7 +184,8 @@ export function mountDownloads(button, { openMatch }) {
     count.textContent = String(n);
     if (panel.hidden) return;
     const finished = items.some((x) => x.state === "done" || x.state === "failed");
-    panel.replaceChildren(
+    // replaceChildren 不像 el() 会跳过 null，空着的位置要先滤掉，不然页面上显示「null」
+    panel.replaceChildren(...[
       el("div", { class: "dl-head" },
         el("b", {}, t("dl.title")),
         el("span", { class: "spacer" }),
@@ -205,7 +206,7 @@ export function mountDownloads(button, { openMatch }) {
         el("div", { class: `r2 ${it.state === "failed" ? "err" : it.state === "done" ? "ok" : ""}` }, detail(it)),
         progressBar(it),
       )),
-    );
+    ].filter(Boolean));
   }
   onChange(render);
   render();
