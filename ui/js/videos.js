@@ -168,11 +168,12 @@ function heroVideos(m, p) {
     const kind = c.kind ?? "kill";
     if (c.file) out.push({ m, p, file: c.file, time: c.time, secs: c.end - c.start, kind: t(kind === "assist" ? "product.unitAssists" : "product.unitKills"), when: span(c.start, c.end), clip: { ...c, kind } });
   }
-  // 成品和集锦（击杀集锦、三杀 16:40、自定义集锦）。单个时刻带开始时间；以前拼的集锦按以前的叫法（击杀集锦、高光集锦），更早的叫"合集"
+  // 成品和集锦（击杀集锦、三杀、自定义集锦）。以前拼的集锦按以前的叫法（击杀集锦、高光集锦），更早的叫"合集"。
+  // 单个时刻原来带开始的游戏时间（「三杀 16:40」），2026-12-03 去掉：用户看不出是什么时间，太迷惑
   for (const comp of p.compilations) {
     const moment = comp.start != null;
     const kind = moment || comp.kind === "custom" || (comp.clips && comp.kind) ? productName(comp.kind) : collectionName(comp.kind);
-    out.push({ m, p, file: comp.file, time: comp.time, secs: comp.secs ?? (moment ? comp.end - comp.start : 0), kind, when: moment ? clock(comp.start) : null });
+    out.push({ m, p, file: comp.file, time: comp.time, secs: comp.secs ?? (moment ? comp.end - comp.start : 0), kind, when: null });
   }
   return out;
 }
