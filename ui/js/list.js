@@ -64,6 +64,7 @@ export async function showHome(view, dialog, { openMatch }) {
   const acctBox = el("div", { class: "acct" });
   const batchBtn = el("button", { type: "button", class: "danger", hidden: true });
   // 全选 / 全不选（2026-11-12 用户要的，批量删除用），放在工具栏最左边：全勾上了就变成「全不选」，和比赛页的片段一样
+  // 全选 / 取消（2026-12-02 用户定，原来「全不选」多一个字，按钮会变宽）
   const allBtn = el("button", { type: "button", class: "all-btn", hidden: true });
   let viewMode = savedView();
   const views = ["cards", "list"];

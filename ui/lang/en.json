@@ -222,7 +222,7 @@
   "home.pick": "Select",
   "match.you": "You",
   "match.highlightsSub": "{kills} kills and {assists} effective assists in {n} clips",
-  "match.selectNone": "Select none",
+  "match.selectNone": "Clear",
   "match.radiantWon": "Radiant victory",
   "match.direWon": "Dire victory",
   "match.clipsHint": "Click a row to tick or untick it",

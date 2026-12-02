@@ -199,8 +199,6 @@ main { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; paddi
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 /* 比赛录像页：输入框和工具栏一行，下面紧接着列表 */
 .toolbar-row { margin: 4px 0 12px; }
-/* 「全选」「全不选」一样宽，切换时不挪 */
-.toolbar-row .all-btn { min-width: 6.5em; }
 .muted { color: var(--muted); }
 .error { color: var(--danger); }
 
