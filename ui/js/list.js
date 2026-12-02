@@ -78,7 +78,8 @@ export async function showHome(view, dialog, { openMatch }) {
   view.replaceChildren(
     // 标题旁不写「11 场」（2026-11-25 用户：放在账号切换旁边很怪，卡片一眼就看得到有几场）
     el("div", { class: "page-head" }, el("h1", {}, t("list.title")), acctBox),
-    el("div", { class: "row", style: "margin-bottom:6px" }, idInput, idBtn, idMsg),
+    // 点这一行（输入框、「打开比赛」）不收起下载列表
+    el("div", { class: "row", style: "margin-bottom:6px", "data-keep-downloads": "" }, idInput, idBtn, idMsg),
     el("div", { class: "row", style: "margin:16px 0 12px" },
       allBtn,
       el("div", { class: "spacer" }),

@@ -174,8 +174,12 @@ export function mountDownloads(button, { openMatch }) {
   const close = () => { panel.hidden = true; button.classList.remove("on"); };
   const open = () => { panel.hidden = false; button.classList.add("on"); render(); };
   button.addEventListener("click", (e) => { e.stopPropagation(); panel.hidden ? open() : close(); });
-  // 点别处或按 Esc 收起
-  document.addEventListener("click", (e) => { if (!panel.hidden && !panel.contains(e.target) && !button.contains(e.target)) close(); });
+  // 点别处或按 Esc 收起。点比赛录像页的输入框和「打开比赛」（带 data-keep-downloads 的那一行）不收起，
+  // 一边看着列表一边接着输（2026-12-02 用户要的；原来一聚焦输入框就收起了）
+  document.addEventListener("click", (e) => {
+    if (panel.hidden || panel.contains(e.target) || button.contains(e.target) || e.target.closest?.("[data-keep-downloads]")) return;
+    close();
+  });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
 
   function render() {
