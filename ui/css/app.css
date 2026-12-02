@@ -144,7 +144,8 @@ input[type="number"] { width: 90px; }
 .dl-btn .n { position: absolute; top: 2px; right: 0; min-width: 16px; background: var(--accent); color: #fff; border-radius: 99px; font: 600 10.5px/16px var(--num); padding: 0 4px; text-align: center; }
 .dl-btn .n[hidden] { display: none; }
 /* 下拉列表：每一场两行，第一行比赛 ID、状态、按钮，第二行说明，在下的再加一条进度 */
-.dl-panel { position: fixed; top: 58px; right: 150px; z-index: 40; width: 460px; max-height: calc(100vh - 80px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line-hover); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
+/* 贴着窗口右边（2026-12-02 用户：贴右边好一点），和右上角的窗口按钮对齐 */
+.dl-panel { position: fixed; top: 58px; right: 12px; z-index: 40; width: 460px; max-height: calc(100vh - 80px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line-hover); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
 .dl-panel[hidden] { display: none; }
 .dl-panel .dl-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .dl-panel .dl-head b { font-weight: 600; }
