@@ -10,6 +10,8 @@
   "list.unreadable": "Unreadable",
   "list.idPlaceholder": "Match ID",
   "match.title": "Match {id}",
+  "match.copyId": "Copy match ID",
+  "common.copied": "Copied",
   "match.parsing": "Reading the replay…",
   "match.radiant": "Radiant",
   "match.dire": "Dire",

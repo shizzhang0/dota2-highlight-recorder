@@ -4,7 +4,7 @@
 // 原来逐个勾片段的那套挪到「自定义」
 import * as api from "./api.js";
 import { resolve, t } from "./i18n.js";
-import { clock, dim, el, heroIcon, heroName, heroPic, length, productName, sceneTags, span } from "./format.js";
+import { clock, copyButton, dim, el, heroIcon, heroName, heroPic, length, productName, sceneTags, span } from "./format.js";
 import { settings, persist } from "./state.js";
 import { play, revealButton, videoTitle } from "./videos.js";
 import { downloadError } from "./downloads.js";
@@ -503,6 +503,8 @@ export async function showMatch(view, matchId, opts) {
     backBar,
     el("div", { class: "page-head" },
       el("h1", {}, t("match.title", { id: info.match_id })),
+      // 比赛 ID 旁的复制按钮（2026-12-02 用户要的），复制的只是那串数字
+      copyButton(String(info.match_id), t("match.copyId")),
       // 时长和胜负标签（2026-11-25 起胜负是标签，原来「48:04 · 天辉胜利」）。原来最后还有「版本 6972」（录像的构建号），用户看不懂，2026-11-19 去掉
       el("span", { class: "meta" }, clock(info.duration), result),
     ),

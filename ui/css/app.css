@@ -329,6 +329,10 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .page-head { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
 .page-head h1 { margin: 0; font: 600 26px var(--num); letter-spacing: .5px; }
 .page-head .meta { color: var(--muted); font-family: var(--num); }
+/* 复制按钮（比赛页标题旁）：只有图标，平时灰色，复制好了变绿对勾 */
+.copy-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; margin-left: -8px; align-self: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+.copy-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.copy-btn.done, .copy-btn.done:hover:not(:disabled) { color: var(--radiant); }
 /* 不用「·」分隔以后（2026-11-25）：主次靠颜色、类别靠标签、并列的靠间距 */
 .hk-hero { color: var(--text); }
 .hk-kind { color: #f0c35a; margin-left: 8px; }

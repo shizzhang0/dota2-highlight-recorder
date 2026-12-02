@@ -10,6 +10,8 @@
   "list.unreadable": "无法读取",
   "list.idPlaceholder": "输入比赛 ID",
   "match.title": "比赛 {id}",
+  "match.copyId": "复制比赛 ID",
+  "common.copied": "已复制",
   "match.parsing": "正在解析录像…",
   "match.radiant": "天辉",
   "match.dire": "夜魇",

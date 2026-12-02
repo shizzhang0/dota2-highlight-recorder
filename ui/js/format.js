@@ -93,6 +93,42 @@ export function heroKind(hero, kind, when) {
  * 英雄名和玩家名一起出现时统一这样（2026-11-25 用户定，照片头的样式）：英雄名在前、亮，玩家名在后或下一行、灰色，中间不用「·」 */
 export const dim = (text) => el("span", { class: "dim" }, text);
 
+const COPY_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></svg>';
+const CHECK_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+
+/** 复制文字到剪贴板：先用系统剪贴板接口，不行再用老办法（临时文本框 + 复制命令） */
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    // 接口用不了时走下面
+  }
+  const box = el("textarea", { style: "position:fixed;left:-9999px;top:0", readonly: true });
+  box.value = text;
+  document.body.append(box);
+  box.select();
+  document.execCommand("copy");
+  box.remove();
+}
+
+/** 复制按钮（只有图标）：点了复制 `text`，图标变成对勾、提示「已复制」，1.5 秒后变回来（2026-12-02 用户要能复制比赛页的比赛 ID） */
+export function copyButton(text, title) {
+  const b = el("button", { type: "button", class: "copy-btn", title, "aria-label": title });
+  b.innerHTML = COPY_ICON;
+  let timer = null;
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    await copyText(text);
+    b.innerHTML = CHECK_ICON;
+    b.classList.add("done");
+    b.title = t("common.copied");
+    clearTimeout(timer);
+    timer = setTimeout(() => { b.innerHTML = COPY_ICON; b.classList.remove("done"); b.title = title; }, 1500);
+  });
+  return b;
+}
+
 /** 游戏模式标签（本地录像）：加速模式琥珀色，全英雄选择蓝色，其他灰色 */
 export function modeTag(mode) {
   const name = modeName(mode);
