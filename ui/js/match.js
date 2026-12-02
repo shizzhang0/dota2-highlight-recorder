@@ -7,7 +7,7 @@ import { resolve, t } from "./i18n.js";
 import { clock, dim, el, heroIcon, heroName, heroPic, length, productName, sceneTags, span } from "./format.js";
 import { settings, persist } from "./state.js";
 import { play, revealButton, videoTitle } from "./videos.js";
-import { downloadError } from "./list.js";
+import { downloadError } from "./downloads.js";
 
 const MODES = ["rec", "custom"];
 

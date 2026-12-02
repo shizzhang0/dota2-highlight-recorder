@@ -135,6 +135,34 @@ input[type="number"] { width: 90px; }
 .nav button.active { background: var(--panel-2); color: var(--text); font-weight: 600; }
 /* 录制中：可以点，回到进度页 */
 .recording-badge { color: var(--accent); font-weight: 600; border-color: transparent; background: transparent; }
+/* 导航栏右边的「下载」按钮：有下载时才出现，正在下和排队的场数是小红点 */
+.dl-btn { display: inline-flex; align-items: center; gap: 6px; margin-right: 6px; padding: 5px 12px; font-size: 13px; }
+.dl-btn[hidden] { display: none; }
+.dl-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.dl-btn .n { background: var(--accent); color: #fff; border-radius: 99px; font: 600 11px/16px var(--num); padding: 0 6px; }
+.dl-btn .n[hidden] { display: none; }
+.dl-btn.on { background: var(--hover); border-color: var(--line-hover); }
+/* 下拉列表：每一场两行，第一行比赛 ID、状态、按钮，第二行说明，在下的再加一条进度 */
+.dl-panel { position: fixed; top: 58px; right: 150px; z-index: 40; width: 460px; max-height: calc(100vh - 80px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line-hover); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
+.dl-panel[hidden] { display: none; }
+.dl-panel .dl-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.dl-panel .dl-head b { font-weight: 600; }
+.dl-panel .dl-head button, .dl-panel .acts button { padding: 3px 10px; font-size: 12.5px; }
+.dl-item { display: grid; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.dl-item:last-child { border-bottom: 0; }
+.dl-item .r1 { display: flex; align-items: center; gap: 8px; }
+.dl-item .mid { font: 600 15px var(--num); }
+.dl-item .acts { display: flex; gap: 6px; }
+.dl-item .r2 { color: var(--muted); font-size: 12.5px; }
+.dl-item .r2.ok { color: var(--radiant); }
+.dl-item .r2.err { color: var(--danger); }
+.dl-tag { padding: 0 7px; border-radius: 3px; font-size: 12px; line-height: 18px; border: 1px solid var(--line-hover); color: var(--muted); }
+.dl-tag.run { border-color: rgba(200, 67, 47, .6); color: var(--tag-text); }
+.dl-tag.ok { border-color: rgba(91, 176, 127, .55); color: var(--radiant); }
+.dl-tag.err { border-color: rgba(224, 97, 79, .6); color: var(--danger); }
+.dl-bar { height: 6px; border-radius: 3px; background: var(--panel-2); overflow: hidden; }
+.dl-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width .3s linear; }
+.dl-bar.unknown > i { background: var(--line-hover); }
 /* 有新版本：导航的"设置"后面一个小红点 */
 .nav button.has-update::after {
   content: "";

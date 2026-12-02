@@ -4,6 +4,7 @@ import { loadSettings, settings } from "./state.js";
 import { setHeroNames } from "./format.js";
 import * as api from "./api.js";
 import { showHome } from "./list.js";
+import { mountDownloads } from "./downloads.js";
 import { showMatch } from "./match.js";
 import { confirmBusy, confirmStart, recordingMatch, showRecording, showRecordingFailed, startRecording } from "./record.js";
 import { showVideos } from "./videos.js";
@@ -175,6 +176,7 @@ async function applyLanguage() {
 async function start() {
   await loadSettings();
   await applyLanguage();
+  mountDownloads(document.getElementById("dl-btn"), nav);
   badge.addEventListener("click", () => go({ name: "recording" }));
   // 没有系统标题栏，最小化、最大化、关闭自己做；关闭走的还是系统的关闭流程（录制中会先当作点了停止，见 src-tauri/src/main.rs）
   const win = window.__TAURI__.window.getCurrentWindow();
