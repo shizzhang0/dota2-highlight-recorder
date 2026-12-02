@@ -151,7 +151,7 @@
   "home.kda": "Kills / deaths / assists",
   "home.notMe": "You're not in it",
   "home.err.noMatch": "Match {id} not found: OpenDota has no record of this match. Please check the match ID",
-  "home.err.noUrl": "OpenDota could not get the replay address within 2 minutes. Please try again later, or download it in game under Watch → Match History",
+  "home.err.noUrl": "Timed out getting the replay address. Please try again later",
   "home.err.expired": "The replay has expired: Valve's server no longer has it.",
   "home.err.busy": "This match is already downloading.",
   "home.err.other": "Download failed: {error}",

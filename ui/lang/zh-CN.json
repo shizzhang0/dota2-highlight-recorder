@@ -151,7 +151,7 @@
   "home.kda": "击杀 / 死亡 / 助攻",
   "home.notMe": "未参与本场",
   "home.err.noMatch": "找不到比赛 {id}：OpenDota 中没有这场比赛，请确认比赛 ID",
-  "home.err.noUrl": "OpenDota 在 2 分钟内未能获取到这场比赛的录像地址，请稍后重试，或在游戏的「观战 → 比赛记录」中下载",
+  "home.err.noUrl": "获取录像地址超时，请稍后重试",
   "home.err.expired": "录像已过期：Valve 服务器上已经没有这场的录像了。",
   "home.err.busy": "这场正在下载。",
   "home.err.other": "下载失败：{error}",
