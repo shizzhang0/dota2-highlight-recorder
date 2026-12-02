@@ -135,6 +135,37 @@ input[type="number"] { width: 90px; }
 .nav button.active { background: var(--panel-2); color: var(--text); font-weight: 600; }
 /* 录制中：可以点，回到进度页 */
 .recording-badge { color: var(--accent); font-weight: 600; border-color: transparent; background: transparent; }
+/* 导航栏右边的下载按钮：有下载时才出现，只有图标、没有边框（2026-12-02 用户要的），
+   正在下和排队的场数是图标右上角的小红点；鼠标停上去提示「下载」 */
+.dl-btn { position: relative; display: inline-grid; place-items: center; width: 36px; height: 36px; margin-right: 6px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+.dl-btn:hover:not(:disabled), .dl-btn.on { background: var(--hover); color: var(--text); }
+.dl-btn[hidden] { display: none; }
+.dl-btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.dl-btn .n { position: absolute; top: 2px; right: 0; min-width: 16px; background: var(--accent); color: #fff; border-radius: 99px; font: 600 10.5px/16px var(--num); padding: 0 4px; text-align: center; }
+.dl-btn .n[hidden] { display: none; }
+/* 下拉列表：每一场两行，第一行比赛 ID、状态、按钮，第二行说明，在下的再加一条进度 */
+/* 贴着窗口右边（2026-12-02 用户：贴右边好一点），和右上角的窗口按钮对齐 */
+.dl-panel { position: fixed; top: 58px; right: 12px; z-index: 40; width: 460px; max-height: calc(100vh - 80px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line-hover); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
+.dl-panel[hidden] { display: none; }
+.dl-panel .dl-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.dl-panel .dl-head b { font-weight: 600; }
+.dl-panel .dl-head button, .dl-panel .acts button { padding: 3px 10px; font-size: 12.5px; }
+.dl-empty { margin: 0; padding: 18px 14px; color: var(--muted); font-size: 13px; text-align: center; }
+.dl-item { display: grid; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.dl-item:last-child { border-bottom: 0; }
+.dl-item .r1 { display: flex; align-items: center; gap: 8px; }
+.dl-item .mid { font: 600 15px var(--num); }
+.dl-item .acts { display: flex; gap: 6px; }
+.dl-item .r2 { color: var(--muted); font-size: 12.5px; }
+.dl-item .r2.ok { color: var(--radiant); }
+.dl-item .r2.err { color: var(--danger); }
+.dl-tag { padding: 0 7px; border-radius: 3px; font-size: 12px; line-height: 18px; border: 1px solid var(--line-hover); color: var(--muted); }
+.dl-tag.run { border-color: rgba(200, 67, 47, .6); color: var(--tag-text); }
+.dl-tag.ok { border-color: rgba(91, 176, 127, .55); color: var(--radiant); }
+.dl-tag.err { border-color: rgba(224, 97, 79, .6); color: var(--danger); }
+.dl-bar { height: 6px; border-radius: 3px; background: var(--panel-2); overflow: hidden; }
+.dl-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width .3s linear; }
+.dl-bar.unknown > i { background: var(--line-hover); }
 /* 有新版本：导航的"设置"后面一个小红点 */
 .nav button.has-update::after {
   content: "";
