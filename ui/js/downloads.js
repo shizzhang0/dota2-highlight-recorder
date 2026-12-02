@@ -178,12 +178,10 @@ export function mountDownloads(button, { openMatch }) {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
 
   function render() {
-    // 列表空了就不显示按钮；有正在下或排队的才显示数字
+    // 按钮一直显示（2026-12-02 用户定；原来列表空了就藏起来，找不到、右上角还会跟着挪）；有正在下或排队的才显示数字
     const n = activeCount();
-    button.hidden = items.length === 0;
     count.hidden = n === 0;
     count.textContent = String(n);
-    if (!items.length) close();
     if (panel.hidden) return;
     const finished = items.some((x) => x.state === "done" || x.state === "failed");
     panel.replaceChildren(
@@ -191,6 +189,8 @@ export function mountDownloads(button, { openMatch }) {
         el("b", {}, t("dl.title")),
         el("span", { class: "spacer" }),
         el("button", { type: "button", hidden: !finished, onclick: clearFinished }, t("dl.clearFinished"))),
+      // 空的时候一句话（用户嫌长的说明啰嗦）
+      items.length ? null : el("p", { class: "dl-empty" }, t("dl.empty")),
       ...items.map((it) => el("div", { class: "dl-item" },
         el("div", { class: "r1" },
           el("span", { class: "mid" }, it.id),

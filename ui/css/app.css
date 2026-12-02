@@ -149,6 +149,7 @@ input[type="number"] { width: 90px; }
 .dl-panel .dl-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .dl-panel .dl-head b { font-weight: 600; }
 .dl-panel .dl-head button, .dl-panel .acts button { padding: 3px 10px; font-size: 12.5px; }
+.dl-empty { margin: 0; padding: 18px 14px; color: var(--muted); font-size: 13px; text-align: center; }
 .dl-item { display: grid; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .dl-item:last-child { border-bottom: 0; }
 .dl-item .r1 { display: flex; align-items: center; gap: 8px; }

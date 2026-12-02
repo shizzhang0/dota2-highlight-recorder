@@ -98,6 +98,7 @@
   "home.dl.saving": "正在保存…",
   "home.dl.cancel": "取消",
   "dl.title": "下载",
+  "dl.empty": "暂无下载",
   "dl.clearFinished": "清除已完成",
   "dl.state.queued": "排队",
   "dl.state.finding": "找录像地址",

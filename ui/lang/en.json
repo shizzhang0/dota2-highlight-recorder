@@ -98,6 +98,7 @@
   "home.dl.saving": "Saving…",
   "home.dl.cancel": "Cancel",
   "dl.title": "Downloads",
+  "dl.empty": "No downloads",
   "dl.clearFinished": "Clear finished",
   "dl.state.queued": "Queued",
   "dl.state.finding": "Finding replay",
