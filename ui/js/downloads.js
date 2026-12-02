@@ -23,7 +23,7 @@ export function downloadError(e, id) {
   }
 }
 
-/** 一项：{ id（字符串）, state: queued / running / done / failed, progress（Rust 侧 DownloadProgress）, speed, last, error }。
+/** 一项：{ id（字符串）, state: queued / running / done / failed / cancelled, progress（Rust 侧 DownloadProgress）, speed, last, error }。
  * 最近加的在上面 */
 const items = [];
 const changeHandlers = new Set();
@@ -92,27 +92,25 @@ async function start(it) {
     it.state = "done";
     doneHandlers.forEach((fn) => fn(it.id));
   } catch (e) {
-    if (e?.kind === "cancelled") {
-      // 取消了就从列表里拿掉（取消按钮的意思就是不要了）
-      const i = items.indexOf(it);
-      if (i >= 0) items.splice(i, 1);
-    } else {
-      it.state = "failed";
-      it.error = e;
-    }
+    // 取消了留在列表里，标「已取消」，能重试、能移除（2026-12-02 用户：原来直接拿掉，只有一项时就成了「暂无下载」，像什么都没发生）
+    it.state = e?.kind === "cancelled" ? "cancelled" : "failed";
+    it.error = e;
   }
   changed();
   pump();
 }
 
-/** 取消：排队的直接拿掉；在下的通知后台停下（停下后 `start` 把它拿掉） */
+/** 取消：排队的直接标成已取消；在下的通知后台停下（停下后 `start` 标成已取消） */
 export function cancel(id) {
   const it = items.find((x) => x.id === String(id));
   if (!it) return;
   if (it.state === "running") return api.cancelDownload(Number(it.id));
-  items.splice(items.indexOf(it), 1);
+  if (it.state === "queued") it.state = "cancelled";
   changed();
 }
+
+/** 已经结束的（下好了、失败了、取消了）：能移除、能被「清除已完成」清掉 */
+const finished = (it) => it.state === "done" || it.state === "failed" || it.state === "cancelled";
 
 export function remove(id) {
   const i = items.findIndex((x) => x.id === String(id) && x.state !== "running" && x.state !== "queued");
@@ -120,9 +118,9 @@ export function remove(id) {
   changed();
 }
 
-/** 清除已完成：已下载和失败的都拿掉 */
+/** 清除已完成：已下载、失败、已取消的都拿掉 */
 export function clearFinished() {
-  for (let i = items.length - 1; i >= 0; i--) if (items[i].state === "done" || items[i].state === "failed") items.splice(i, 1);
+  for (let i = items.length - 1; i >= 0; i--) if (finished(items[i])) items.splice(i, 1);
   changed();
 }
 
@@ -131,6 +129,7 @@ function detail(it) {
   if (it.state === "queued") return t("dl.queued", { n: MAX_PARALLEL });
   if (it.state === "done") return t("dl.doneText");
   if (it.state === "failed") return downloadError(it.error, it.id);
+  if (it.state === "cancelled") return t("home.dl.cancelled");
   const p = it.progress ?? {};
   if (p.stage === "waiting_for_url") return t("home.dl.waiting", { secs: p.waited_secs, max: p.max_secs });
   if (p.stage === "saving") return t("home.dl.saving");
@@ -171,6 +170,9 @@ export function mountDownloads(button, { openMatch }) {
   const count = button.querySelector(".n");
   const panel = el("div", { class: "dl-panel", role: "dialog", "aria-label": t("dl.title"), hidden: true });
   document.body.append(panel);
+  // 框里的点击不往外传：点「取消」「重试」「移除」后列表马上重画，被点的按钮已经不在页面上，
+  // 传到 document 会被当成点了框外面、把框收起（2026-12-02 实测）
+  panel.addEventListener("click", (e) => e.stopPropagation());
   const close = () => { panel.hidden = true; button.classList.remove("on"); };
   const open = () => { panel.hidden = false; button.classList.add("on"); render(); };
   button.addEventListener("click", (e) => { e.stopPropagation(); panel.hidden ? open() : close(); });
@@ -188,13 +190,13 @@ export function mountDownloads(button, { openMatch }) {
     count.hidden = n === 0;
     count.textContent = String(n);
     if (panel.hidden) return;
-    const finished = items.some((x) => x.state === "done" || x.state === "failed");
+    const anyFinished = items.some(finished);
     // replaceChildren 不像 el() 会跳过 null，空着的位置要先滤掉，不然页面上显示「null」
     panel.replaceChildren(...[
       el("div", { class: "dl-head" },
         el("b", {}, t("dl.title")),
         el("span", { class: "spacer" }),
-        el("button", { type: "button", hidden: !finished, onclick: clearFinished }, t("dl.clearFinished"))),
+        el("button", { type: "button", hidden: !anyFinished, onclick: clearFinished }, t("dl.clearFinished"))),
       // 空的时候一句话（用户嫌长的说明啰嗦）
       items.length ? null : el("p", { class: "dl-empty" }, t("dl.empty")),
       ...items.map((it) => el("div", { class: "dl-item" },
@@ -204,8 +206,8 @@ export function mountDownloads(button, { openMatch }) {
           el("span", { class: "spacer" }),
           el("span", { class: "acts" },
             it.state === "done" ? el("button", { type: "button", onclick: () => { close(); openMatch(Number(it.id)); } }, t("dl.open")) : null,
-            it.state === "failed" ? el("button", { type: "button", onclick: () => add(it.id) }, t("dl.retry")) : null,
-            it.state === "done" || it.state === "failed"
+            it.state === "failed" || it.state === "cancelled" ? el("button", { type: "button", onclick: () => add(it.id) }, t("dl.retry")) : null,
+            finished(it)
               ? el("button", { type: "button", onclick: () => remove(it.id) }, t("dl.remove"))
               : el("button", { type: "button", onclick: () => cancel(it.id) }, t("home.dl.cancel")))),
         el("div", { class: `r2 ${it.state === "failed" ? "err" : it.state === "done" ? "ok" : ""}` }, detail(it)),
