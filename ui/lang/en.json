@@ -99,6 +99,7 @@
   "home.dl.cancel": "Cancel",
   "dl.title": "Downloads",
   "dl.empty": "No downloads",
+  "dl.already": "Match {id} is already downloading",
   "dl.clearFinished": "Clear finished",
   "dl.state.queued": "Queued",
   "dl.state.finding": "Finding replay",

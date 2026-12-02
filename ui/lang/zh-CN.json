@@ -99,6 +99,7 @@
   "home.dl.cancel": "取消",
   "dl.title": "下载",
   "dl.empty": "暂无下载",
+  "dl.already": "比赛 {id} 已经在下载了",
   "dl.clearFinished": "清除已完成",
   "dl.state.queued": "排队",
   "dl.state.finding": "找录像地址",

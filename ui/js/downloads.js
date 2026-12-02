@@ -60,15 +60,16 @@ function listen() {
 export const activeCount = () => items.filter((x) => x.state === "queued" || x.state === "running").length;
 export const all = () => items;
 
-/** 加一场：已经在列表里排队或在下就不重复加；下好了或失败了的，重新下 */
+/** 加一场：已经在列表里排队或在下就不重复加，返回 false；下好了或失败了的，重新下。加进去了返回 true */
 export function add(id) {
   id = String(id);
   const old = items.find((x) => x.id === id);
-  if (old && (old.state === "queued" || old.state === "running")) return;
+  if (old && (old.state === "queued" || old.state === "running")) return false;
   if (old) items.splice(items.indexOf(old), 1);
   items.unshift({ id, state: "queued", progress: null, speed: 0, last: null, error: null });
   changed();
   pump();
+  return true;
 }
 
 /** 有空位就把排在最前面（最早加）的开始下 */

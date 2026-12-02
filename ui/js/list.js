@@ -50,10 +50,11 @@ export async function showHome(view, dialog, { openMatch }) {
     const id = idInput.value.trim();
     if (!/^\d+$/.test(id)) return say("error", t("home.badId"));
     if (rows.some((r) => String(r.match_id) === id && !r.error)) return openMatch(Number(id));
-    say("muted", "");
-    downloads.add(id);
-    downloads.reveal();
     idInput.value = "";
+    // 已经在下或在排队：不再弹出下拉列表，输入框旁边说一句（2026-12-02 用户：重复输入会不停跳出下载框）
+    if (!downloads.add(id)) return say("muted", t("dl.already", { id }));
+    say("muted", "");
+    downloads.reveal();
   };
   idBtn.addEventListener("click", openTyped);
   idInput.addEventListener("keydown", (e) => e.key === "Enter" && openTyped());
