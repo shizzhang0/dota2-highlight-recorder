@@ -97,7 +97,6 @@
   "home.dl.progressNoTotal": "正在下载，已下载 {done} MB（{speed} MB/s）",
   "home.dl.saving": "正在保存…",
   "home.dl.cancel": "取消",
-  "dl.button": "下载",
   "dl.title": "下载",
   "dl.clearFinished": "清除已完成",
   "dl.state.queued": "排队",

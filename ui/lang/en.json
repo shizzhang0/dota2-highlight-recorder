@@ -97,7 +97,6 @@
   "home.dl.progressNoTotal": "Downloading, {done} MB so far ({speed} MB/s)",
   "home.dl.saving": "Saving…",
   "home.dl.cancel": "Cancel",
-  "dl.button": "Downloads",
   "dl.title": "Downloads",
   "dl.clearFinished": "Clear finished",
   "dl.state.queued": "Queued",
