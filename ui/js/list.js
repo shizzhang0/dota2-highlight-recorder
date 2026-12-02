@@ -64,7 +64,8 @@ export async function showHome(view, dialog, { openMatch }) {
   const acctBox = el("div", { class: "acct" });
   const batchBtn = el("button", { type: "button", class: "danger", hidden: true });
   // 全选 / 全不选（2026-11-12 用户要的，批量删除用），放在工具栏最左边：全勾上了就变成「全不选」，和比赛页的片段一样
-  const allBtn = el("button", { type: "button", hidden: true });
+  // 全选 / 取消（2026-12-02 用户定，原来「全不选」多一个字，按钮会变宽）
+  const allBtn = el("button", { type: "button", class: "all-btn", hidden: true });
   let viewMode = savedView();
   const views = ["cards", "list"];
   const viewButtons = views.map((v) => el("button", { type: "button", role: "radio", onclick: () => setView(v) }, t(`home.view.${v}`)));
@@ -78,12 +79,16 @@ export async function showHome(view, dialog, { openMatch }) {
   view.replaceChildren(
     // 标题旁不写「11 场」（2026-11-25 用户：放在账号切换旁边很怪，卡片一眼就看得到有几场）
     el("div", { class: "page-head" }, el("h1", {}, t("list.title")), acctBox),
-    // 点这一行（输入框、「打开比赛」）不收起下载列表
-    el("div", { class: "row", style: "margin-bottom:6px", "data-keep-downloads": "" }, idInput, idBtn, idMsg),
-    el("div", { class: "row", style: "margin:16px 0 12px" },
-      allBtn,
+    // 输入框和工具栏并成一行（2026-12-02 用户选的 A，原来分两行、左右各空一大块）：
+    // 左边输比赛 ID、「打开比赛」和提示，右边全选、删除选中的、卡片 / 列表、刷新。窗口窄了自己换行。
+    // 点输入框那一组（data-keep-downloads）不收起下载列表
+    el("div", { class: "row toolbar-row" },
+      el("div", { class: "row", "data-keep-downloads": "" }, idInput, idBtn, idMsg),
       el("div", { class: "spacer" }),
+      // 「删除选中的 N 场」放在「全选」左边：右边是靠右排的，它出现时只往左边多占地方，「全选」不挪位置
+      // （2026-12-02 用户：点了全选，「全不选」位置变了，很怪）
       batchBtn,
+      allBtn,
       el("div", { class: "segmented", role: "radiogroup", "aria-label": t("home.view") }, viewButtons),
       refreshBtn,
     ),
