@@ -114,9 +114,13 @@ export async function startRecording(dialog, { matchId, player, hero, clips, pro
       if (text && e.kind !== "clip_started") rec.step = text;
       update();
     }),
+    // 点了停止：标题、提示条、导航上的标记都改成「正在停止」，大字跟着收尾的事件走（让游戏退出、改回窗口大小）。
+    // 2026-12-02 游戏卡死，停止收尾了 4 分钟，标题和导航一直写着「录制中」，用户以为没停下来
     listen("record-stopping", (reason) => {
       rec.stopping = true;
       rec.step = t("rec.stopping");
+      const badge = document.getElementById("recording-badge");
+      if (badge) badge.textContent = t("nav.stopping");
       update();
     }),
     listen("record-confirm", async (q) => {
@@ -241,8 +245,10 @@ export function showRecording(view, { onVideos, onRetry }) {
     setMeta(heroName(rec.hero), String(rec.matchId), n ? t("rec.nth", { n, total }) : null,
       rec.started ? t("rec.elapsed", { time: clock((Date.now() - rec.started) / 1000) }) : null);
     stopBtn.disabled = rec.stopping;
+    title.textContent = t(rec.stopping ? "rec.title.stopping" : "rec.title");
     // 预计时长还没报来（刚点开始的一瞬间）就先不写还要多久
-    warn.textContent = rec.estimated == null ? t("rec.windowNoTime") : t("rec.window", { left: timeLeft() });
+    warn.textContent = rec.stopping ? t("rec.stoppingHint")
+      : rec.estimated == null ? t("rec.windowNoTime") : t("rec.window", { left: timeLeft() });
 
     const c = rec.clips.find((x) => x.index === rec.current);
     if (c && !rec.stopping) {

@@ -19,6 +19,7 @@ export function describe(e) {
     case "compiling": return t("ev.compiling", { n: e.n, total: e.total, name: e.name });
     case "compilation_done": return t("ev.compiled", { path: e.path, secs: e.secs.toFixed(1) });
     case "restoring_window_size": return t("ev.restoringSize", { w: e.width, h: e.height });
+    case "ended_hung_game": return t("ev.endedHung");
     case "window_size_restored": return t("ev.sizeRestored", { w: e.width, h: e.height });
     case "window_size_not_restored": return t("ev.sizeNotRestored", { w: e.width, h: e.height, error: e.error });
     case "restore_failed": return t("ev.restoreFailed", { error: e.error });

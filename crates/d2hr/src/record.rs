@@ -40,6 +40,7 @@ impl Host for Console {
             Event::Compiling { n, total, name } => println!("生成第 {n}/{total} 个视频：{name}…"),
             Event::CompilationDone { path, secs } => println!("合集 → {}（{secs:.1} 秒）", path.display()),
             Event::RestoringWindowSize { width, height } => println!("让游戏退出，把显示设置里的窗口大小改回 {width}×{height}…"),
+            Event::EndedHungGame => println!("游戏没有响应，已经结束了它"),
             Event::WindowSizeRestored { width, height } => println!("窗口大小已改回 {width}×{height}"),
             Event::WindowSizeNotRestored { width, height, error } => {
                 println!("没能改回窗口大小（{error}），请在游戏的视频设置里自己改回 {width}×{height}")
