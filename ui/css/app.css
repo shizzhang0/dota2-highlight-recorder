@@ -134,7 +134,7 @@ input[type="number"] { width: 90px; }
 .nav button:hover:not(:disabled) { color: var(--text); }
 .nav button.active { background: var(--panel-2); color: var(--text); font-weight: 600; }
 /* 录制中：可以点，回到进度页 */
-.recording-badge { color: var(--accent); font-weight: 600; border-color: transparent; background: transparent; }
+.recording-badge { color: var(--accent); font-weight: 600; border-color: transparent; background: transparent; margin-right: 4px; }
 /* 导航栏右边的下载按钮：有下载时才出现，只有图标、没有边框（2026-12-02 用户要的），
    正在下和排队的场数是图标右上角的小红点；鼠标停上去提示「下载」 */
 .dl-btn { position: relative; display: inline-grid; place-items: center; width: 36px; height: 36px; margin-right: 6px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
