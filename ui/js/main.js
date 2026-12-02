@@ -93,6 +93,8 @@ async function settingsSaved() {
 /** 录制中导航上显示"录制中"（点它回到进度页） */
 function setRecording(on) {
   badge.hidden = !on;
+  // 点了停止时 record.js 把它改成「正在停止」，下一次录制改回来
+  badge.textContent = t("nav.recording");
   if (on) gameStatus.hidden = true;
 }
 

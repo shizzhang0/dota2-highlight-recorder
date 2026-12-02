@@ -70,3 +70,42 @@ pub fn client_rect(window: HWND) -> Option<(i32, i32, i32, i32)> {
     }
     Some((origin.x, origin.y, r.right - r.left, r.bottom - r.top))
 }
+
+/// 窗口是不是卡死了（Windows 标题栏显示「未响应」的那种：5 秒没处理消息）
+pub fn is_hung(window: HWND) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(window) }.as_bool()
+}
+
+/// 结束这个窗口所在的进程，返回进程号。只结束 dota2.exe：先核对进程的程序名，不是就不动。
+/// 给卡死的游戏用（2026-12-02 游戏启动 4 秒就卡死，点停止后等了 4 分钟它也没退，只能结束它）
+pub fn end_process(window: HWND) -> Result<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    };
+    let mut pid = 0u32;
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 {
+        bail!("拿不到游戏窗口的进程号");
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let name = match QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) {
+            Ok(()) => String::from_utf16_lossy(&buf[..len as usize]),
+            Err(e) => {
+                let _ = CloseHandle(h);
+                return Err(e.into());
+            }
+        };
+        if !name.to_ascii_lowercase().ends_with(r"\dota2.exe") {
+            let _ = CloseHandle(h);
+            bail!("进程 {pid} 不是 dota2.exe（{name}），不结束");
+        }
+        let ended = TerminateProcess(h, 1);
+        let _ = CloseHandle(h);
+        ended?;
+    }
+    Ok(pid)
+}

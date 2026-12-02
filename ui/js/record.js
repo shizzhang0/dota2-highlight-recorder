@@ -111,12 +111,24 @@ export async function startRecording(dialog, { matchId, player, hero, clips, pro
       else if (e.kind === "segment_started") { rec.bar = 0; rec.frames = [0, e.frames]; }
       else if (e.kind === "segment_progress") { rec.bar = e.frames / e.total; rec.frames = [e.frames, e.total]; }
       else if (e.kind === "segment_done") rec.bar = 1;
+      // 片段录完、游戏已经退了，开始生成视频：页面换成「正在生成视频」。原来标题、导航还写「录制中」，
+      // 大字停在最后一个片段上（2026-12-03 用户：录制完了，为啥还显示录制中）
+      else if (e.kind === "compiling") {
+        rec.compiling = { n: e.n, total: e.total, name: e.name };
+        rec.current = null; rec.bar = null; rec.frames = null;
+        const badge = document.getElementById("recording-badge");
+        if (badge && !rec.stopping) badge.textContent = t("nav.compiling");
+      }
       if (text && e.kind !== "clip_started") rec.step = text;
       update();
     }),
+    // 点了停止：标题、提示条、导航上的标记都改成「正在停止」，大字跟着收尾的事件走（让游戏退出、改回窗口大小）。
+    // 2026-12-02 游戏卡死，停止收尾了 4 分钟，标题和导航一直写着「录制中」，用户以为没停下来
     listen("record-stopping", (reason) => {
       rec.stopping = true;
       rec.step = t("rec.stopping");
+      const badge = document.getElementById("recording-badge");
+      if (badge) badge.textContent = t("nav.stopping");
       update();
     }),
     listen("record-confirm", async (q) => {
@@ -238,14 +250,24 @@ export function showRecording(view, { onVideos, onRetry }) {
   const progress = () => {
     const total = rec.clips.length;
     const n = rec.current == null ? 0 : rec.clips.findIndex((c) => c.index === rec.current) + 1;
-    setMeta(heroName(rec.hero), String(rec.matchId), n ? t("rec.nth", { n, total }) : null,
+    const making = rec.compiling && !rec.stopping ? rec.compiling : null;
+    setMeta(heroName(rec.hero), String(rec.matchId),
+      making ? t("rec.videoNth", { n: making.n, total: making.total }) : n ? t("rec.nth", { n, total }) : null,
       rec.started ? t("rec.elapsed", { time: clock((Date.now() - rec.started) / 1000) }) : null);
     stopBtn.disabled = rec.stopping;
+    title.textContent = t(rec.stopping ? "rec.title.stopping" : making ? "rec.title.compiling" : "rec.title");
     // 预计时长还没报来（刚点开始的一瞬间）就先不写还要多久
-    warn.textContent = rec.estimated == null ? t("rec.windowNoTime") : t("rec.window", { left: timeLeft() });
+    warn.textContent = rec.stopping ? t("rec.stoppingHint") : making ? t("rec.compilingHint")
+      : rec.estimated == null ? t("rec.windowNoTime") : t("rec.window", { left: timeLeft() });
 
     const c = rec.clips.find((x) => x.index === rec.current);
-    if (c && !rec.stopping) {
+    if (making) {
+      // 生成视频：小字「生成视频 1 / 2」，大字是视频的内容（文件名 比赛ID_英雄_内容 的最后一截，例如「击杀集锦」）
+      lbl.textContent = t("rec.videoNth", { n: making.n, total: making.total });
+      big.textContent = making.name.split("_").slice(2).join("_") || making.name;
+      big.style.fontSize = "";
+      victims.replaceChildren();
+    } else if (c && !rec.stopping) {
       lbl.textContent = t("rec.nowClip", { n: c.index });
       big.textContent = span(c.start, c.end);
       victims.replaceChildren(el("span", { class: "lbl", style: "margin-right:6px" }, t("rec.kills")), ...c.victims.map((v) => heroIcon(v)));

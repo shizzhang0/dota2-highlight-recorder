@@ -277,6 +277,8 @@ pub enum Event {
     CompilationDone { path: PathBuf, secs: f64 },
     /// 让游戏退出，把显示设置里的窗口大小改回去
     RestoringWindowSize { width: u32, height: u32 },
+    /// 游戏卡死了（Windows 标成「未响应」），让它退出也不理，就直接结束了它
+    EndedHungGame,
     WindowSizeRestored { width: u32, height: u32 },
     WindowSizeNotRestored { width: u32, height: u32, error: String },
     /// 游戏设置没能全部恢复
@@ -334,17 +336,48 @@ fn wait_dota_gone(timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-/// 让还在启动的游戏退出：每隔几秒连一次控制台发 `quit`，直到游戏窗口没了，返回它退没退。
+/// 游戏卡死（窗口「未响应」）连着这么久，让它退出也不理，就直接结束它
+const HUNG_END_AFTER: Duration = Duration::from_secs(20);
+
+/// 让我们这次启动的游戏退出：每隔几秒连一次控制台发 `quit`，直到游戏窗口没了，返回它退没退。
 /// 启动中途（还在加载）收到的 `quit` 游戏不理：2026-11-20 启动 7 秒时点了停止，发了一次 `quit`，
-/// 游戏一直没退，60 秒后放弃，显示设置也没改回去；加载完再发一次 2 秒就退了
-fn quit_until_gone(timeout: Duration) -> bool {
+/// 游戏一直没退，60 秒后放弃，显示设置也没改回去；加载完再发一次 2 秒就退了。
+/// 游戏卡死了（Windows 标成「未响应」）连着 `HUNG_END_AFTER` 就直接结束它：2026-12-02 游戏启动 4 秒就卡死，
+/// 点了停止后这里发了 180 秒 `quit`、又等了 60 秒，界面一直停在「录制中」，窗口大小也没改回去。
+/// 只在我们这次带 `-w -h` 启动了游戏时调用（用户自己开的游戏不会被结束）
+fn quit_until_gone(host: &dyn Host, timeout: Duration) -> bool {
     let started = Instant::now();
-    while dota_running() {
+    let mut hung_since: Option<Instant> = None;
+    let mut last_quit: Option<Instant> = None;
+    let mut ended = false;
+    while let Ok(w) = game::window::dota_window() {
         if started.elapsed() > timeout {
+            line(&format!("等了 {timeout:?} 游戏还没退出"));
             return false;
         }
-        let _ = Netcon::connect(NETCON_PORT).and_then(|mut c| c.send("quit"));
-        std::thread::sleep(Duration::from_secs(5));
+        if last_quit.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            let _ = Netcon::connect(NETCON_PORT).and_then(|mut c| c.send("quit"));
+            last_quit = Some(Instant::now());
+        }
+        if game::window::is_hung(w) {
+            let since = *hung_since.get_or_insert_with(|| {
+                line("游戏没有响应（窗口「未响应」）");
+                Instant::now()
+            });
+            if !ended && since.elapsed() >= HUNG_END_AFTER {
+                ended = true;
+                match game::window::end_process(w) {
+                    Ok(pid) => {
+                        line(&format!("游戏卡死 {} 秒，让它退出也不理，结束了它（进程 {pid}）", since.elapsed().as_secs()));
+                        host.event(Event::EndedHungGame);
+                    }
+                    Err(e) => line(&format!("游戏卡死了，但没能结束它：{e:#}")),
+                }
+            }
+        } else if hung_since.take().is_some() {
+            line("游戏又有响应了");
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
     true
 }
@@ -499,15 +532,29 @@ fn guard_when_window(o: &Options, timeout: Duration) -> Result<Option<game::inpu
     game::input_guard::start().map(Some)
 }
 
-/// 把显示设置里的窗口大小改回 `original`（要等带 `-w -h` 启动的游戏退出后）
-fn restore_window_size(host: &dyn Host, account: Option<u32>, original: Option<(u32, u32)>) {
-    if let (Some(account), Some((width, height))) = (account, original) {
+/// 让带 `-w -h` 启动的游戏退出（卡死了就结束它，见 `quit_until_gone`），再把显示设置里的窗口大小改回 `original`：
+/// 游戏会把启动时的大小写进显示设置（2026-12-02 发现启动不久就写了，不只是退出时）。返回游戏退没退。
+/// 一开始就告诉界面「正在关闭游戏，把窗口大小改回…」：原来等游戏退了才说，之前几分钟界面没有任何变化
+fn quit_and_restore(host: &dyn Host, account: Option<u32>, original: Option<(u32, u32)>, timeout: Duration) -> bool {
+    let size = account.zip(original);
+    if let Some((_, (width, height))) = size {
         host.event(Event::RestoringWindowSize { width, height });
-        match wait_dota_gone(Duration::from_secs(60)).and_then(|()| game::steam::set_video_size(account, width, height)) {
+    }
+    let gone = quit_until_gone(host, timeout);
+    if let Some((account, (width, height))) = size {
+        let restored = if gone {
+            // 窗口没了进程可能还在收尾（还会再写一次显示设置），等一会儿再改
+            std::thread::sleep(Duration::from_secs(3));
+            game::steam::set_video_size(account, width, height)
+        } else {
+            Err(anyhow!("等了 {timeout:?} 游戏还没退出"))
+        };
+        match restored {
             Ok(()) => host.event(Event::WindowSizeRestored { width, height }),
             Err(e) => host.event(Event::WindowSizeNotRestored { width, height, error: format!("{e:#}") }),
         }
     }
+    gone
 }
 
 /// 录制。调用方负责在开始前清掉上一轮的取消标记（`game::cancel::reset`），命令行另外负责接管 Ctrl+C
@@ -610,8 +657,7 @@ fn run_inner(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], 
             // 2026-11-10 实测：启动中点了停止，游戏留着，之后它退出时写进了 1920×1080，下一轮还把它当成了"原来的大小"
             if sized {
                 let _hold = cancel::hold();
-                done.game_quit = quit_until_gone(Duration::from_secs(180));
-                restore_window_size(host, account, original_size);
+                done.game_quit = quit_and_restore(host, account, original_size, Duration::from_secs(180));
             }
             return Err(e);
         }
@@ -625,14 +671,15 @@ fn run_inner(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], 
     // 下面这些收尾也不能被取消打断
     let hold = cancel::hold();
     // 中途停下或出错时保留游戏，方便接着录（重新启动要多等约 40 秒）；保留的话把窗口恢复（万一被最小化了）
-    if (o.quit && result.is_ok()) || sized {
+    if sized {
+        // 我们带 -w -h 启动的：让它退出（卡死了就结束它），再把窗口大小改回去
+        let _ = s.con().send("quit");
+        done.game_quit = quit_and_restore(host, account, original_size, Duration::from_secs(60));
+    } else if o.quit && result.is_ok() {
         let _ = s.con().send("quit");
         done.game_quit = true;
     } else if let Ok(w) = game::window::dota_window() {
         game::window::restore(w);
-    }
-    if sized {
-        restore_window_size(host, account, original_size);
     }
     match (&result, &restored) {
         (Ok(_), Ok(())) => {
