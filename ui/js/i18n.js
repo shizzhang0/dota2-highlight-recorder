@@ -23,7 +23,10 @@ export async function loadLang(lang) {
 /** 取词条，`{name}` 换成 vars 里的值 */
 export function t(key, vars = {}) {
   const s = dict[key] ?? fb[key] ?? key;
-  return s.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? "");
+  // {名字} 换成值；{名字:单数|复数} 按这个数是不是 1 选一个——英文的单复数，例如「{n} {n:video|videos} recorded」。
+  // 中文不用。2026-12-03 起，原来英文数量是 1 时也写复数（「1 videos recorded」）
+  return s.replace(/\{(\w+)(?::([^|{}]*)\|([^{}]*))?\}/g, (_, k, one, other) =>
+    other === undefined ? (vars[k] ?? "") : Number(vars[k]) === 1 ? one : other);
 }
 
 /** Rust 侧给界面看的文字（报错、录制中的询问，src-tauri/src/uierr.rs）：「@键名」或「@键名 {JSON 参数}」，

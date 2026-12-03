@@ -329,7 +329,8 @@ export async function showMatch(view, matchId, opts) {
     const card = (x) => {
       // 击杀集锦、助攻集锦（都太少时合成的高光集锦）按击杀、助攻次数说；高光时刻（同一种合成一个，2026-11-18 用户定）按次数说，只有一次就写时间
       const units = { kills: "product.unitKills", assists: "product.unitAssists", highlights: "product.unitKillsAssists" };
-      const unit = t(units[x.kind] ?? "product.unitMoments");
+      // 单位按总数选单复数（英文「All 1 kill」）
+      const unit = t(units[x.kind] ?? "product.unitMoments", { n: x.total });
       // 左边说明，右边时长（2026-11-25 起分两边，原来用「·」连）
       const sub = [
         el("span", {}, x.start != null ? t("product.at", { time: clock(x.start) })
