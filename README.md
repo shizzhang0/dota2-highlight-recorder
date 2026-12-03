@@ -20,7 +20,7 @@
   <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-![Match page: pick a player, see the timeline, tick the clips to record](docs/images/match-en.jpg)
+![Match page: pick a player, see the timeline, tick the videos to make](docs/images/match-en.jpg)
 
 <sub>Game imagery and hero art in the screenshots © Valve.</sub>
 
@@ -34,16 +34,16 @@ Runs on Windows 10/11 (64-bit).
 
 ## How to use it
 
-1. **Pick a match**: the home page lists the replays already downloaded in the game. If yours isn't there, enter the match ID and the app downloads it, getting the address from [OpenDota](https://www.opendota.com/) (only the match ID is sent).
-2. **Pick a player and clips**: on the match page, choose whose highlights to record (you by default). The app lists that player's highlight clips: each kill starts from when the fight actually began, kills close together are merged, and multi-kills are marked. Untick what you don't want and choose a camera:
+1. **Pick a match**: "Local replays" lists the replays already downloaded in the game. If yours isn't there, enter the match ID and the app downloads it, getting the address from [OpenDota](https://www.opendota.com/) (only the match ID is sent). Downloads show in the list at the top right, and several can run at once.
+2. **Pick a player and videos**: on the match page, choose whose highlights to record (you by default). The timeline marks that player's kills and assists: each kill starts from when the fight actually began, kills close together are merged, and multi-kills are marked. Under "Recommended", tick the videos to make (kill highlights, triple kills and the like), or pick clips yourself under "Custom". Then choose a camera:
    - **Hero chase**: the hero stays in the middle of the screen;
    - **Player view**: the player's own camera at the time.
-3. **Record**: click "Start recording". The app starts Dota, plays the clips back in the game and encodes them with the graphics card while recording.
-4. **See the results**: recorded videos are under "Recorded videos", where you can play them, show them in the folder, or carry on with clips not yet recorded. You get one video per clip, plus an optional compilation.
+3. **Make the videos**: click "Make". The app starts Dota, plays the clips it needs back in the game and encodes them with the graphics card while recording. Once the clips are done the game closes, and the app adds the intro and transitions to make the videos.
+4. **See the results**: finished videos are under "Recorded", where you can play them, show them in the folder, or delete them.
 
-| Local replays | Recorded videos |
+| Local replays | Recorded |
 | --- | --- |
-| ![Local replays](docs/images/matches-en.jpg) | ![Recorded videos](docs/images/videos-en.jpg) |
+| ![Local replays](docs/images/matches-en.jpg) | ![Recorded](docs/images/videos-en.jpg) |
 
 File names follow the UI language and look like `9096983180_Sven_Kill_highlights.mp4`: match ID, hero, then what the video is. A second custom compilation of the same hero gets `_2`, then `_3`, and so on.
 
