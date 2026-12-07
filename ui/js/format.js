@@ -17,6 +17,11 @@ export function length(secs) {
   return secs < 60 ? `${secs.toFixed(1)}s` : clock(secs);
 }
 
+/** 大约的时长（推荐卡片上的「约 56s」）：一分钟以内取整秒，说了「约」就不带小数（2026-12-07） */
+export function approxLength(secs) {
+  return secs < 59.5 ? `${Math.round(secs)}s` : clock(secs);
+}
+
 let heroes = {};
 
 /** 换语言时调用：英雄名表来自游戏自带的本地化文件 */
