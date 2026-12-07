@@ -61,6 +61,8 @@ function ask(dialog, question, id) {
 // 点导航上的"录制中"回到进度页，按这里的状态重画。null = 没在录
 // { matchId, hero, clips（plan 的片段行）, current（正在录的片段序号）, done（录好的序号）, started（开录的时刻）,
 //   step, bar（这一段的进度 0–1；null = 还没开始录）, frames: [已录帧, 共几帧], log: [文字], stopping,
+//   videos（片段录完后要生成的视频的文件名；空 = 没有「生成视频」这一步）, compiling（正在生成第几个）,
+//   encode: [已编码秒数, 视频总秒数],
 //   result（录完后 Rust 发来的结果；有它就是录完了，进度页显示结果） }
 let rec = null;
 /** 当前进度页的刷新函数（切走后它的元素已经不在文档里，调了也不显示） */
@@ -77,7 +79,7 @@ const resultKind = (f) => (f.error ? "error" : f.cancelled ? "stopped" : "done")
 /** 开始录制：`clips` 是要录的片段（plan 返回的行），`camera` 是比赛页上选的镜头。
  * 录制结束调 `onFinished(结果)`；没能开始调 `onFailed(原因)` */
 export async function startRecording(dialog, { matchId, player, hero, clips, products = [], camera, compile, onFinished, onFailed }) {
-  const mine = { matchId, hero, clips, current: null, done: new Set(), started: null, step: t("rec.starting"), bar: null, frames: null, log: [], stopping: false };
+  const mine = { matchId, hero, clips, current: null, done: new Set(), started: null, step: t("rec.starting"), bar: null, frames: null, log: [], stopping: false, videos: [], compiling: null, encode: null };
   rec = mine;
   const update = () => page?.();
   let poll = null;
@@ -96,6 +98,7 @@ export async function startRecording(dialog, { matchId, player, hero, clips, pro
     // 预计要录多久（秒，从开始录算，不含启动游戏），横幅上算还要多久用
     listen("record-started", (s) => {
       rec.estimated = s.estimated_secs;
+      rec.videos = s.videos ?? [];
       update();
     }),
     listen("record-event", (e) => {
@@ -115,9 +118,14 @@ export async function startRecording(dialog, { matchId, player, hero, clips, pro
       // 大字停在最后一个片段上（2026-12-03 用户：录制完了，为啥还显示录制中）
       else if (e.kind === "compiling") {
         rec.compiling = { n: e.n, total: e.total, name: e.name };
-        rec.current = null; rec.bar = null; rec.frames = null;
+        rec.current = null; rec.bar = 0; rec.frames = null; rec.encode = null;
         const badge = document.getElementById("recording-badge");
         if (badge && !rec.stopping) badge.textContent = t("nav.compiling");
+      }
+      // 生成视频的进度：ffmpeg 编到第几秒（2026-12-07 起，原来这一步没有进度）
+      else if (e.kind === "compile_progress" && rec.compiling?.n === e.n && !rec.stopping) {
+        rec.bar = e.total > 0 ? e.secs / e.total : 0;
+        rec.encode = [e.secs, e.total];
       }
       if (text && e.kind !== "clip_started") rec.step = text;
       update();
@@ -126,7 +134,9 @@ export async function startRecording(dialog, { matchId, player, hero, clips, pro
     // 2026-12-02 游戏卡死，停止收尾了 4 分钟，标题和导航一直写着「录制中」，用户以为没停下来
     listen("record-stopping", (reason) => {
       rec.stopping = true;
-      rec.step = t("rec.stopping");
+      // 生成视频时停止：游戏早就退了，只是停下编码
+      rec.step = t(rec.compiling ? "rec.stoppingMaking" : "rec.stopping");
+      if (rec.compiling) { rec.bar = null; rec.encode = null; }
       const badge = document.getElementById("recording-badge");
       if (badge) badge.textContent = t("nav.stopping");
       update();
@@ -160,6 +170,8 @@ export async function startRecording(dialog, { matchId, player, hero, clips, pro
 
 /** 进度页（2026-11-11 改版）：上面是正在录的片段（英雄大图、时间、被杀英雄、这一段的进度），
  * 下面一排小卡片是全部片段的状态，详细记录折叠起来。按 `rec` 画，录制状态变了就重画会变的部分。
+ * 要生成视频时分两步（2026-12-07 起）：标题下的步骤条「① 录制片段 — ② 生成视频」，片段卡片下面列出要生成的视频；
+ * 第二步大卡片显示正在生成的视频和真实的编码进度（原来片段录完就没有进度了，只在折叠的记录里有一行）。
  * 录完原地改文字：标题、中间大字换成结果，「停止录制」收起，左上角出现「← 已录视频」（`onVideos`）——
  * 和比赛页的返回一样固定在顶部，鼠标侧键也能用（2026-11-17 用户定：原来右上的蓝色「查看视频」按钮位置和说法都怪） */
 export function showRecording(view, { onVideos, onRetry }) {
@@ -185,6 +197,7 @@ export function showRecording(view, { onVideos, onRetry }) {
     }
   };
   document.addEventListener("mouseup", onMouseBack);
+  const stepper = el("div", { class: "stepper", hidden: true });
   const warn = el("p", { class: "warn" });
   const lbl = el("span", { class: "lbl" });
   const big = el("span", { class: "big" });
@@ -194,17 +207,22 @@ export function showRecording(view, { onVideos, onRetry }) {
   const pct = el("div", { class: "pct" });
   const note = el("div", { class: "note", hidden: true });
   const steps = el("div", { class: "rec-steps" });
+  const clipsHint = el("p", { class: "sub" }, t("rec.allClipsHint"));
+  const videosHead = el("h2", { class: "rec-videos-head", hidden: true }, t("rec.videos"));
+  const videosHint = el("p", { class: "sub", hidden: true }, t("rec.videosHint"));
+  const videos = el("div", { class: "rec-steps rec-videos", hidden: true });
   const log = el("ol", { class: "log" });
   const logTitle = el("summary", {});
   view.replaceChildren(
     backBar,
     el("div", { class: "page-head" }, title, meta, el("div", { class: "spacer" }), stopBtn),
+    stepper,
     warn,
     el("div", { class: "card" }, el("div", { class: "rec-now" },
       rec ? heroPic(rec.hero) : "",
       el("div", { class: "what" }, lbl, big, victims, barBox, pct, note),
     )),
-    el("div", { class: "card" }, el("h2", {}, t("rec.allClips")), el("p", { class: "sub" }, t("rec.allClipsHint")), steps),
+    el("div", { class: "card" }, el("h2", {}, t("rec.allClips")), clipsHint, steps, videosHead, videosHint, videos),
     el("details", { class: "card rec-log" }, logTitle, log),
   );
   // 录完：标题、按钮、中间大字换成结果；下面的片段卡片和详细记录照旧
@@ -255,16 +273,19 @@ export function showRecording(view, { onVideos, onRetry }) {
       making ? t("rec.videoNth", { n: making.n, total: making.total }) : n ? t("rec.nth", { n, total }) : null,
       rec.started ? t("rec.elapsed", { time: clock((Date.now() - rec.started) / 1000) }) : null);
     stopBtn.disabled = rec.stopping;
+    stopBtn.textContent = t(rec.compiling ? "rec.stopMaking" : "rec.stop");
     title.textContent = t(rec.stopping ? "rec.title.stopping" : making ? "rec.title.compiling" : "rec.title");
     // 预计时长还没报来（刚点开始的一瞬间）就先不写还要多久
-    warn.textContent = rec.stopping ? t("rec.stoppingHint") : making ? t("rec.compilingHint")
+    warn.textContent = rec.stopping ? t(rec.compiling ? "rec.stoppingMakingHint" : "rec.stoppingHint") : making ? t("rec.compilingHint")
       : rec.estimated == null ? t("rec.windowNoTime") : t("rec.window", { left: timeLeft() });
+    // 游戏已经退出，这条不再是要用户留意的提醒，换成平常的灰色
+    warn.classList.toggle("calm", Boolean(rec.compiling));
 
     const c = rec.clips.find((x) => x.index === rec.current);
     if (making) {
       // 生成视频：小字「生成视频 1 / 2」，大字是视频的内容（文件名 比赛ID_英雄_内容 的最后一截，例如「击杀集锦」）
       lbl.textContent = t("rec.videoNth", { n: making.n, total: making.total });
-      big.textContent = making.name.split("_").slice(2).join("_") || making.name;
+      big.textContent = videoLabel(making.name);
       big.style.fontSize = "";
       victims.replaceChildren();
     } else if (c && !rec.stopping) {
@@ -281,10 +302,45 @@ export function showRecording(view, { onVideos, onRetry }) {
     if (c) big.style.fontSize = "";
     barBox.hidden = rec.bar === null;
     fill.style.width = `${Math.min(100, (rec.bar ?? 0) * 100)}%`;
-    pct.replaceChildren(...(rec.frames ? [
+    pct.replaceChildren(...(making ? [
+      el("span", {}, `${Math.round((rec.bar ?? 0) * 100)}%`),
+      rec.encode ? el("span", {}, t("rec.encoded", { done: clock(rec.encode[0]), total: clock(rec.encode[1]) })) : "",
+    ] : rec.frames ? [
       el("span", {}, t("rec.segmentPct", { pct: Math.round((rec.bar ?? 0) * 100) })),
       el("span", {}, t("rec.frames", { done: rec.frames[0], total: rec.frames[1] })),
     ] : []));
+  };
+  // 步骤条：① 录制片段 — ② 生成视频。正在做的那步红底，做完的绿色对勾；录完后按结果打勾。没有要生成的视频就不显示
+  const drawStepper = () => {
+    stepper.hidden = !rec.videos.length;
+    if (stepper.hidden) return;
+    const f = rec.result;
+    const clipsDone = Boolean(rec.compiling) || (f && rec.done.size === rec.clips.length);
+    const s1 = clipsDone ? "ok" : f ? "" : "on";
+    const s2 = f ? (f.products ? "ok" : "") : rec.compiling ? "on" : "";
+    const item = (state, n, label) => el("span", { class: `s ${state}` }, el("span", { class: "n" }, state === "ok" ? "✓" : String(n)), label);
+    stepper.replaceChildren(item(s1, 1, t("rec.stepClips")), el("span", { class: "line" }), item(s2, 2, t("rec.stepVideos")));
+  };
+  // 要生成的视频：等待 / 生成中 N% / 已生成；录完后没生成的写「未生成」。成品是全部做好才一起改名的，有一个就是全都有
+  const drawVideos = () => {
+    const has = rec.videos.length > 0;
+    const f = rec.result;
+    videosHead.hidden = videos.hidden = !has;
+    // 录完后不再是「要生成的」；左上角已经有「← 高光视频」，不再说会出现在哪
+    videosHead.textContent = t(f ? "rec.videosResult" : "rec.videos");
+    videosHint.hidden = !has || Boolean(f);
+    // 有成品时单段做完就删了，「会出现在高光视频里」说的是下面的视频
+    clipsHint.hidden = has;
+    videos.replaceChildren(...rec.videos.map((name, i) => {
+      const n = i + 1;
+      const done = f ? f.products > 0 : Boolean(rec.compiling) && n < rec.compiling.n;
+      const cur = !f && !done && rec.compiling?.n === n;
+      const pct = Math.round((rec.bar ?? 0) * 100);
+      const label = done ? t("rec.vst.done") : cur ? (rec.stopping ? t("rec.vst.stopping") : t("rec.vst.cur", { pct })) : t(f ? "rec.vst.skipped" : "rec.vst.wait");
+      return el("div", { class: `rec-step ${done ? "done" : cur ? "cur" : ""}` },
+        el("span", { class: "nm" }, videoLabel(name)),
+        el("span", { class: "st" }, label));
+    }));
   };
   // 横幅上的"还要多久"：预计录制时长减去已经录了多久（还没开始录就是整个预计时长，不含启动游戏），按分钟往上取整
   const timeLeft = () => {
@@ -300,6 +356,8 @@ export function showRecording(view, { onVideos, onRetry }) {
     if (!rec || !big.isConnected) return;
     if (rec.result) finished(rec.result);
     else progress();
+    drawStepper();
+    drawVideos();
     // 录完后没录到的片段写「未录」，不再是「等待」
     const waiting = rec.result ? "rec.st.skipped" : "rec.st.wait";
     steps.replaceChildren(...rec.clips.map((x) => {
@@ -316,6 +374,9 @@ export function showRecording(view, { onVideos, onRetry }) {
   };
   page();
 }
+
+/** 视频文件名（比赛ID_英雄_内容，`clips::file_name`）里给人看的那截，例如「击杀集锦」 */
+const videoLabel = (name) => name.split("_").slice(2).join("_") || name;
 
 /** 没能开始录制：显示原因和返回按钮 */
 export function showRecordingFailed(view, message, back) {

@@ -575,5 +575,21 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .rec-step.done .st { color: var(--radiant); }
 .rec-step.cur { border-color: var(--accent); }
 .rec-step.cur .st { color: var(--accent); }
+/* 录制页的两步（2026-12-07）：标题下「① 录制片段 — ② 生成视频」，正在做的红底、做完的绿色对勾；片段卡片下面是要生成的视频 */
+.stepper { display: flex; align-items: center; gap: 10px; margin: -6px 0 16px; font-size: 14px; color: var(--muted); }
+.stepper[hidden] { display: none; }
+.stepper .s { display: flex; align-items: center; gap: 8px; }
+.stepper .n { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 600 12px var(--num); border: 1px solid var(--line-hover); }
+.stepper .s.on { color: var(--text); font-weight: 600; }
+.stepper .s.on .n { background: var(--accent); border-color: var(--accent); color: #fff; }
+.stepper .s.ok { color: var(--radiant); }
+.stepper .s.ok .n { border-color: rgba(91, 176, 127, .6); color: var(--radiant); }
+.stepper .line { width: 48px; height: 1px; background: var(--line-hover); }
+.rec-videos-head { margin-top: 20px !important; }
+.rec-videos { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.rec-videos[hidden] { display: none; }
+.rec-step .nm { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 生成视频时游戏已经退了：提示条换成平常的灰色 */
+.warn.calm { background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); }
 details.rec-log summary { cursor: pointer; color: var(--muted); }
 details.rec-log .log { margin-top: 10px; }
