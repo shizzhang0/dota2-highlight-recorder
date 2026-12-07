@@ -24,6 +24,7 @@ impl Host for Console {
             Event::ReplayLoaded
             | Event::SegmentStarted { .. }
             | Event::SegmentProgress { .. }
+            | Event::CompileProgress { .. }
             | Event::GameWindow { .. } => {}
             Event::Recording { block_input, encoder, .. } => {
                 println!("开始录制，用 {encoder} 编码。Dota 在最前面录；要停下，切回这里按 Ctrl+C。");

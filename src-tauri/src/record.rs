@@ -140,6 +140,8 @@ struct Started {
     clips: usize,
     /// 预计总耗时（秒，不含启动游戏），按这台机器实测的录制速度估
     estimated_secs: f32,
+    /// 片段录完后要生成的视频（文件名，不含扩展名）；空 = 没有「生成视频」这一步
+    videos: Vec<String>,
 }
 
 /// 录完或出错时弹系统通知（用户可能在用别的程序）。`lang` 是界面语言
@@ -345,7 +347,8 @@ pub async fn start_recording(
 
     cancel::reset();
     let estimated_secs: f32 = selected.iter().map(|s| s.clip.estimated_seconds(&p)).sum();
-    let _ = app.emit("record-started", Started { clips: selected.len(), estimated_secs });
+    let videos = o.outputs.iter().map(|x| x.name.clone()).collect();
+    let _ = app.emit("record-started", Started { clips: selected.len(), estimated_secs, videos });
     // 录制期间：进度窗跟着 Dota 窗口走（游戏一启动就出现）；点了停止就告诉界面"正在停下"（恢复设置要几秒）；
     // 拦下了用户的操作就告诉进度窗，让用户知道"点了没用、也不影响录制"
     let watcher = app.clone();

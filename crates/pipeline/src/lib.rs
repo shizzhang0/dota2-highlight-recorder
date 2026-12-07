@@ -201,11 +201,11 @@ impl Logged<'_> {
     fn worth_logging(&self, e: &Event) -> bool {
         let mut last = self.last_progress.lock().unwrap_or_else(|e| e.into_inner());
         match e {
-            Event::SegmentStarted { .. } => {
+            Event::SegmentStarted { .. } | Event::Compiling { .. } => {
                 *last = None;
                 true
             }
-            Event::SegmentProgress { .. } => {
+            Event::SegmentProgress { .. } | Event::CompileProgress { .. } => {
                 let due = last.is_none_or(|t| t.elapsed() >= PROGRESS_LOG_EVERY);
                 if due {
                     *last = Some(Instant::now());
@@ -273,6 +273,8 @@ pub enum Event {
     ClipDone { index: usize, path: PathBuf, secs: f64 },
     /// 开始做第 `n` 个成品（共 `total` 个，从 1 算）：重新编码、加过渡，要几十秒
     Compiling { n: usize, total: usize, name: String },
+    /// 第 `n` 个成品编到第几秒（`secs`，共 `total` 秒），大约每半秒报一次
+    CompileProgress { n: usize, secs: f32, total: f32 },
     /// 合集做好了
     CompilationDone { path: PathBuf, secs: f64 },
     /// 让游戏退出，把显示设置里的窗口大小改回去
@@ -807,11 +809,18 @@ fn make_outputs(host: &dyn Host, ff: &Ffmpeg, codec: Codec, o: &Options, parts: 
         for (k, out) in o.outputs.iter().enumerate() {
             let files: Vec<(PathBuf, Option<(f32, f32)>)> =
                 out.parts.iter().map(|p| parts.get(p.index).map(|f| (f.clone(), p.range)).context("成品用到的片段没录成")).collect::<Result<_>>()?;
-            host.event(Event::Compiling { n: k + 1, total: o.outputs.len(), name: out.name.clone() });
+            // 生成视频这一步也能停止（2026-12-07 起）：停了就一个成品都不留，录好的单段留着
+            cancel::check()?;
+            let n = k + 1;
+            host.event(Event::Compiling { n, total: o.outputs.len(), name: out.name.clone() });
             let tmp = o.out.join(format!("{}.making.mp4", out.name));
             made.push((k, tmp.clone(), o.out.join(format!("{}.mp4", out.name))));
             let layer = out.intro.as_ref().and_then(|card| intro_layer(ff, card, &files[0].0, &intro_dir));
-            ff.compile(codec, &files, layer.as_ref().map(|(p, h)| (p.as_path(), *h)), &tmp)?;
+            let mut progress = |secs: f64, total: f64| {
+                host.event(Event::CompileProgress { n, secs: secs as f32, total: total as f32 });
+                !cancel::requested()
+            };
+            ff.compile(codec, &files, layer.as_ref().map(|(p, h)| (p.as_path(), *h)), &tmp, &mut progress)?;
         }
         Ok(())
     })();
