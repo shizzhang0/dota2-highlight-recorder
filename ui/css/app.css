@@ -415,9 +415,10 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .match-card .hero-fallback.unknown { font: 600 44px var(--num); }
 .match-card .hero .kda { font-family: var(--num); color: var(--text); }
 .match-row .rec { font-size: 12px; padding: 1px 8px; border-radius: 3px; border: 1px solid rgba(91, 176, 127, .55); color: var(--radiant); white-space: nowrap; }
-/* 游戏模式标签：加速模式琥珀色，全英雄选择蓝色，其他灰色（2026-11-16） */
+/* 比赛标签：天梯金色，普通匹配（全英雄选择）蓝色，加速模式紫色，其他灰色（2026-12-07 用户定） */
 .mode { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; font: 400 12px/18px "Segoe UI", sans-serif; letter-spacing: 0; padding: 0 7px; border-radius: 3px; border: 1px solid var(--line-hover); color: var(--muted); white-space: nowrap; }
-.mode.turbo { border-color: #6b4a1c; background: #2a2014; color: #e5b267; }
+.mode.ranked { border-color: #6b4a1c; background: #2a2014; color: #e5b267; }
+.mode.turbo { border-color: #4a3d73; background: #1e1a2e; color: #b9a6f0; }
 .mode.all-pick { border-color: #24476b; background: #141f2b; color: #86b6e6; }
 .match-card .line .mode { flex: none; }
 /* 赛后评选：图标加文字，不要底色。MVP 金色，荣誉提名银色（2026-11-16） */
@@ -540,7 +541,8 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .vid .th .corner-mode { position: absolute; top: 6px; right: 6px; }
 .vid .th .corner-mode:empty { display: none; }
 .vid .th .corner-mode .mode { background: rgba(0, 0, 0, .72); }
-.vid .th .corner-mode .mode.turbo { background: rgba(42, 32, 20, .92); }
+.vid .th .corner-mode .mode.ranked { background: rgba(42, 32, 20, .92); }
+.vid .th .corner-mode .mode.turbo { background: rgba(30, 26, 46, .92); }
 .vid .th .corner-mode .mode.all-pick { background: rgba(20, 31, 43, .92); }
 .vid .th .gone { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
 /* 缩略图下面：头像跨两行，右边 2×2 四角对齐（2026-12-01 用户选的 ⑥）：英雄名 | 比赛 ID / 玩家名 | 文件夹、删除。

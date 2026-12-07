@@ -94,9 +94,28 @@ pub struct Score {
     pub assists: u32,
 }
 
-/// 终场计分板，按玩家序号 0-9 排。直接跳到录像最后读计分板，不逐 tick 跑整场，
-/// 比 [`crate::parse`] 快得多（首页列表要给每场显示 K/D/A）
+/// 比赛类型（游戏规则 `m_pGameRules.m_lobbyType`）：天梯
+pub const LOBBY_RANKED: u32 = 7;
+/// 比赛类型：普通匹配（2026-12-07 用本地 18 场核对：用户说是天梯的那场是 7，其余匹配的都是 0）
+pub const LOBBY_UNRANKED: u32 = 0;
+
+/// 跳到录像最后读到的：终场计分板和比赛类型
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FinalState {
+    /// 按玩家序号 0-9 排
+    pub scores: Vec<Score>,
+    /// 比赛类型，见 [`LOBBY_RANKED`]；读不到为 None
+    pub lobby_type: Option<u32>,
+}
+
+/// 终场计分板，按玩家序号 0-9 排，见 [`final_state`]
 pub fn scoreboard(path: impl AsRef<Path>) -> Result<Vec<Score>> {
+    final_state(path).map(|f| f.scores)
+}
+
+/// 终场计分板和比赛类型。直接跳到录像最后读，不逐 tick 跑整场，
+/// 比 [`crate::parse`] 快得多（首页列表要给每场显示 K/D/A 和是不是天梯），一场约 0.1 秒
+pub fn final_state(path: impl AsRef<Path>) -> Result<FinalState> {
     let path = path.as_ref();
     let file = File::open(path).with_context(|| format!("打不开录像 {}", path.display()))?;
     let mut parser = Parser::from_reader(BufReader::new(file)).with_context(|| format!("读不了录像 {}", path.display()))?;
@@ -116,9 +135,14 @@ pub fn scoreboard(path: impl AsRef<Path>) -> Result<Vec<Score>> {
     let get = |i: usize, field: &str| -> u32 {
         try_property!(pr, i32, "m_vecPlayerTeamData.{i:04}.{field}").unwrap_or(0).max(0) as u32
     };
-    Ok((0..players)
+    let scores = (0..players)
         .map(|i| Score { kills: get(i, "m_iKills"), deaths: get(i, "m_iDeaths"), assists: get(i, "m_iAssists") })
-        .collect())
+        .collect();
+    let lobby_type = entities
+        .get_by_class_name("CDOTAGamerulesProxy")
+        .ok()
+        .and_then(|rules| try_property!(rules, u32, "m_pGameRules.m_lobbyType"));
+    Ok(FinalState { scores, lobby_type })
 }
 
 /// 赛后评选：MVP 和两个荣誉提名，按玩家序号 0-9，第一个是 MVP（游戏结算界面上的那个）。

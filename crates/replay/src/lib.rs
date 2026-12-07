@@ -4,7 +4,9 @@
 pub mod download;
 mod local;
 
-pub use local::{LocalReplay, Score as FinalScore, Summary, awards, list, peek, scoreboard};
+pub use local::{
+    FinalState, LOBBY_RANKED, LOBBY_UNRANKED, LocalReplay, Score as FinalScore, Summary, awards, final_state, list, peek, scoreboard,
+};
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -38,6 +40,8 @@ pub struct Replay {
     pub game_build: u32,
     /// 游戏模式（DOTA_GameMode）：22 = 全英雄选择，23 = 加速模式……
     pub game_mode: i32,
+    /// 比赛类型（游戏规则里的 `m_lobbyType`）：7 = 天梯，0 = 普通匹配……读不到为 None，见 [`LOBBY_RANKED`]
+    pub lobby_type: Option<u32>,
     /// 录像总 tick 数
     pub playback_ticks: i32,
     /// 开局号角那一刻的引擎时间（秒），游戏时钟 = 引擎时间 - 此值
@@ -341,6 +345,7 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
         match_id: dota.match_id(),
         game_build,
         game_mode: dota.game_mode(),
+        lobby_type: c.lobby_type,
         playback_ticks,
         game_start_time,
         players,
@@ -359,6 +364,8 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
 #[derive(Default)]
 struct Collector {
     game_start_time: Option<f32>,
+    /// 开局号角那一刻读的比赛类型
+    lobby_type: Option<u32>,
     entries: Vec<RawEntry>,
     /// 每个玩家当前计分板上的击杀、助攻数
     score: Vec<Score>,
@@ -449,6 +456,7 @@ impl Collector {
             let start: f32 = property!(rules, "m_pGameRules.m_flGameStartTime");
             if start > 0.0 {
                 self.game_start_time = Some(start);
+                self.lobby_type = try_property!(rules, u32, "m_pGameRules.m_lobbyType");
             }
             return Ok(());
         };
