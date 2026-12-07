@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 static PARSED: Mutex<Vec<(u64, Arc<Replay>)>> = Mutex::new(Vec::new());
 const KEEP: usize = 4;
 
+/// 匹配的全英雄选择（DOTA_GameMode 22）：天梯和普通匹配都是它，要看比赛类型才分得开
+pub const GAME_MODE_ALL_PICK: i32 = 22;
+
 fn hero(name: &str) -> String {
     name.trim_start_matches("npc_dota_hero_").to_string()
 }
@@ -38,6 +41,8 @@ pub struct ReplayRow {
     duration: Option<f32>,
     /// 游戏模式（DOTA_GameMode，22 = 全英雄选择，23 = 加速模式）；读不了时为 null
     game_mode: Option<i32>,
+    /// 比赛类型（天梯 7 / 普通匹配 0……）：全英雄选择和我在的场次才读（跳到录像最后，和计分板一起），读不到为 null
+    lobby_type: Option<u32>,
     /// 我（`account::me`，默认是 Steam 当前账号）在这场玩的英雄，不在这场为 null
     my_hero: Option<String>,
     my_won: Option<bool>,
@@ -48,16 +53,15 @@ pub struct ReplayRow {
     error: Option<String>,
 }
 
-/// 终场计分板按（比赛 ID, 录像修改时间）缓存：一场约 50ms，首页每次刷新不用重读
-type Board = Vec<replay::FinalScore>;
-static SCORES: Mutex<Vec<((u64, u64), Board)>> = Mutex::new(Vec::new());
+/// 终场计分板和比赛类型按（比赛 ID, 录像修改时间）缓存：一场约 0.1 秒，首页每次刷新不用重读
+static SCORES: Mutex<Vec<((u64, u64), replay::FinalState)>> = Mutex::new(Vec::new());
 
-fn scoreboard(path: &std::path::Path, match_id: u64, modified: u64) -> Option<Board> {
+fn final_state(path: &std::path::Path, match_id: u64, modified: u64) -> Option<replay::FinalState> {
     let key = (match_id, modified);
     if let Some((_, s)) = SCORES.lock().unwrap().iter().find(|(k, _)| *k == key) {
         return Some(s.clone());
     }
-    let s = replay::scoreboard(path).ok()?;
+    let s = replay::final_state(path).ok()?;
     let mut cache = SCORES.lock().unwrap();
     cache.retain(|((id, _), _)| *id != match_id);
     cache.push((key, s.clone()));
@@ -80,6 +84,14 @@ fn awards(path: &std::path::Path, match_id: u64, modified: u64) -> Option<Awards
     Some(a)
 }
 
+/// 本地录像的比赛类型（天梯 / 普通匹配……），录像不在或读不到为 None；和首页列表共用缓存
+pub fn lobby_type(match_id: u64) -> Option<u32> {
+    let path = replays_dir().ok()?.join(format!("{match_id}.dem"));
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let modified = modified.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    final_state(&path, match_id, modified)?.lobby_type
+}
+
 // 要读每场的计分板，放到后台线程跑，别卡住界面
 #[tauri::command(async)]
 pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
@@ -98,6 +110,7 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                 start_time: None,
                 duration: None,
                 game_mode: None,
+                lobby_type: None,
                 my_hero: None,
                 my_won: None,
                 my_score: None,
@@ -109,10 +122,16 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                     row.duration = Some(s.playback_time);
                     row.game_mode = Some(s.game_mode);
                     row.start_time = (s.end_time > 0).then(|| (s.end_time as u64).saturating_sub(s.playback_time as u64));
-                    if let Some(p) = me.and_then(|id| s.players.iter().find(|p| p.account_id == id)) {
+                    let mine = me.and_then(|id| s.players.iter().find(|p| p.account_id == id));
+                    // 全英雄选择要分天梯和普通匹配（2026-12-07）；我在的场次本来就要读计分板，顺带拿到
+                    let fin = (mine.is_some() || s.game_mode == GAME_MODE_ALL_PICK)
+                        .then(|| final_state(&f.path, f.match_id, modified))
+                        .flatten();
+                    row.lobby_type = fin.as_ref().and_then(|b| b.lobby_type);
+                    if let Some(p) = mine {
                         row.my_hero = Some(hero(&p.hero));
                         row.my_won = Some(p.team == s.winner);
-                        row.my_score = scoreboard(&f.path, f.match_id, modified).and_then(|b| b.get(p.player_id).copied());
+                        row.my_score = fin.as_ref().and_then(|b| b.scores.get(p.player_id).copied());
                         row.my_award = awards(&f.path, f.match_id, modified).and_then(|a| match a.iter().position(|&i| i == p.player_id)? {
                             0 => Some("mvp"),
                             _ => Some("honorable"),

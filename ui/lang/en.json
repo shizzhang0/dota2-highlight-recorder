@@ -288,6 +288,8 @@
   "mode.22": "All Pick",
   "mode.23": "Turbo",
   "mode.24": "Mutation",
+  "mode.ranked": "Ranked",
+  "mode.unranked": "Unranked",
   "award.mvp": "MVP",
   "award.mvp.title": "Match MVP",
   "award.honorable": "Mention",

@@ -19,6 +19,9 @@ pub struct Run {
     /// 游戏模式（DOTA_GameMode，22 = 全英雄选择，23 = 加速模式）。2026-11-16 起才记，之前的记录没有
     #[serde(default)]
     pub game_mode: Option<i32>,
+    /// 比赛类型（天梯 7 / 普通匹配 0……，`replay::Replay::lobby_type`）。2026-12-07 起才记
+    #[serde(default)]
+    pub lobby_type: Option<u32>,
     pub player: usize,
     /// 英雄内部名（不带前缀）
     pub hero: String,
@@ -201,6 +204,8 @@ pub struct MatchRecord {
     match_id: u64,
     /// 游戏模式；记录里没有（2026-11-16 之前录的）就读本地录像，录像也没了为 None
     game_mode: Option<i32>,
+    /// 比赛类型（天梯 7 / 普通匹配 0……）；记录里没有（2026-12-07 之前录的）的全英雄选择读本地录像，读不到为 None
+    lobby_type: Option<u32>,
     /// 录像还在本地（已录视频里没了的标「录像已删除」，2026-11-20 起）
     replay: bool,
     /// 最近一次录制的时间
@@ -210,8 +215,8 @@ pub struct MatchRecord {
     runs: Vec<RunSummary>,
 }
 
-/// 按比赛汇总的录制记录，最近录过的比赛在前
-#[tauri::command]
+/// 按比赛汇总的录制记录，最近录过的比赛在前。旧记录可能要读录像（比赛类型），放到后台线程跑
+#[tauri::command(async)]
 pub fn recorded_matches() -> Vec<MatchRecord> {
     // 一个视频都没录成的旧记录（2026-11-20 前也记）跳过
     let runs: Vec<Run> = {
@@ -306,9 +311,15 @@ fn summarize(match_id: u64, runs: &[&Run]) -> MatchRecord {
         let dem = dem.as_deref().filter(|_| replay)?;
         replay::peek(dem).ok().map(|s| s.game_mode)
     });
+    let lobby_type = runs.iter().rev().find_map(|r| r.lobby_type).or_else(|| {
+        (replay && game_mode == Some(crate::matches::GAME_MODE_ALL_PICK))
+            .then(|| crate::matches::lobby_type(match_id))
+            .flatten()
+    });
     MatchRecord {
         match_id,
         game_mode,
+        lobby_type,
         replay,
         last_time: runs.iter().map(|r| r.time).max().unwrap_or(0),
         players,
@@ -515,6 +526,7 @@ mod tests {
             time: 1,
             match_id: 7,
             game_mode: None,
+            lobby_type: None,
             player,
             hero: "slark".into(),
             player_name: String::new(),

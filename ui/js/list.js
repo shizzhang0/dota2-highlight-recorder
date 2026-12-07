@@ -242,7 +242,7 @@ export async function showHome(view, dialog, { openMatch }) {
         ? el("div", { class: `match-row${box.checked ? " picked" : ""}`, onclick: () => openMatch(r.match_id) },
           mine ? heroIcon(r.my_hero) : el("span", { class: "hero-icon hero-fallback" }, "?"),
           el("span", { class: "id" }, String(r.match_id)),
-          el("span", {}, modeTag(r.game_mode)),
+          el("span", {}, modeTag(r.game_mode, r.lobby_type)),
           el("span", { class: "hero" }, heroLine),
           el("span", { class: "num kda", title: kda && t("home.kda") }, kda),
           el("span", {}, mine ? awardTag(r.my_award) : null),
@@ -261,7 +261,7 @@ export async function showHome(view, dialog, { openMatch }) {
         el("div", { class: "info" },
           el("div", { class: "line" },
             el("span", { class: "id" }, String(r.match_id)),
-            modeTag(r.game_mode),
+            modeTag(r.game_mode, r.lobby_type),
             el("span", { class: "stats" }, r.duration == null ? "—" : clock(r.duration))),
           el("div", { class: "line" },
             // 英雄名单独一层，放不下就省略号；战绩、MVP 不缩，右边日期不会被压住（2026-12-01：英文英雄名长，MVP 压到了日期上）

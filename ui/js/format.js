@@ -129,8 +129,12 @@ export function copyButton(text, title) {
   return b;
 }
 
-/** 游戏模式标签（本地录像）：加速模式琥珀色，全英雄选择蓝色，其他灰色 */
-export function modeTag(mode) {
+/** 比赛标签（比赛录像、高光视频），一场一个（2026-12-07 用户定）：天梯金色；普通匹配的全英雄选择写「普通匹配」蓝色；
+ * 加速模式紫色；比赛类型读不到的全英雄选择照旧写模式名、蓝色；其他模式灰色。
+ * `lobby` 是录像里的比赛类型：7 = 天梯，0 = 普通匹配（`replay::LOBBY_RANKED`） */
+export function modeTag(mode, lobby) {
+  if (lobby === 7) return el("span", { class: "mode ranked" }, t("mode.ranked"));
+  if (lobby === 0 && mode === 22) return el("span", { class: "mode all-pick" }, t("mode.unranked"));
   const name = modeName(mode);
   const color = mode === 23 ? " turbo" : mode === 22 || mode === 1 ? " all-pick" : "";
   return name && el("span", { class: `mode${color}` }, name);
