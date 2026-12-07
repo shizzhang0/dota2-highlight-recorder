@@ -4,7 +4,7 @@
 //! 编码器优先用显卡（NVIDIA NVENC、AMD AMF、Intel QSV），都不能用时退回 CPU（x264）。
 //! 2026-11-06 实测（RTX 5070 Ti Laptop）：NVENC 编 2560×1600 每秒 118 帧、1080p 每秒 233 帧，远快于游戏出帧。
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
@@ -154,8 +154,17 @@ impl Ffmpeg {
     /// 要重新编码一遍（流复制做不了过渡），编码器和画质跟录制时一样。2026-11-23 定：照完美时刻的做法，
     /// 他们的集锦片段之间约 0.3 秒交叉溶解、首尾约 0.5 秒黑场（逐帧看过一条他们的击杀集锦）
     /// `inputs`：每段的文件，和只取它的哪一截（文件里从第几秒到第几秒，None = 整段）。
-    /// `intro`：片头图层（`Ffmpeg::intro_layer` 画的透明 PNG）和视频高度；成品太短（`intro::MIN_VIDEO`）时不加
-    pub fn compile(&self, codec: Codec, inputs: &[(std::path::PathBuf, Option<(f32, f32)>)], intro: Option<(&Path, u32)>, out: &Path) -> Result<()> {
+    /// `intro`：片头图层（`Ffmpeg::intro_layer` 画的透明 PNG）和视频高度；成品太短（`intro::MIN_VIDEO`）时不加。
+    /// `on_progress(已编码秒数, 成品总秒数)` 大约每半秒调一次（ffmpeg 的 `-progress`），返回 false 就结束 ffmpeg、返回错误
+    /// （2026-12-07 起：录制页「生成视频」这一步显示真实进度，也能在这一步停止）
+    pub fn compile(
+        &self,
+        codec: Codec,
+        inputs: &[(std::path::PathBuf, Option<(f32, f32)>)],
+        intro: Option<(&Path, u32)>,
+        out: &Path,
+        on_progress: &mut dyn FnMut(f64, f64) -> bool,
+    ) -> Result<()> {
         let mut cuts = Vec::new();
         for (p, range) in inputs {
             // 画面和声音轨长短差几十毫秒，截得比总时长短一点，按同一个长度截，过渡的起点才算得准、声画不错位
@@ -163,10 +172,13 @@ impl Ffmpeg {
             let (a, b) = range.map_or((0.0, end), |(a, b)| (a as f64, (b as f64).min(end)));
             cuts.push((a.max(0.0), (b - a).max(0.1)));
         }
-        let intro = intro.filter(|_| total_length(&cuts) >= crate::intro::MIN_VIDEO);
+        let total = total_length(&cuts);
+        let intro = intro.filter(|_| total >= crate::intro::MIN_VIDEO);
         let graph = compile_graph(&cuts, intro.map(|(_, h)| h));
         let mut cmd = self.command();
         cmd.creation_flags(crate::ffmpeg::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        // 进度一行一个「键=值」写到标准输出；-nostats 免得错误输出里混进进度
+        cmd.args(["-progress", "pipe:1", "-nostats"]);
         for (p, _) in inputs {
             cmd.arg("-i").arg(p);
         }
@@ -178,13 +190,46 @@ impl Ffmpeg {
             .args(codec.quality_args())
             .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
             .arg(out)
-            .stdin(Stdio::null());
-        let o = cmd.output().context("运行不了 ffmpeg")?;
-        if !o.status.success() {
-            bail!("ffmpeg 生成视频出错：{}", String::from_utf8_lossy(&o.stderr).trim());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("运行不了 ffmpeg")?;
+        // 另起线程收 stderr，免得管道写满把 ffmpeg 卡住
+        let mut stderr = child.stderr.take().context("拿不到 ffmpeg 的错误输出")?;
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let stdout = child.stdout.take().context("拿不到 ffmpeg 的标准输出")?;
+        let mut stopped = false;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Some(secs) = progress_secs(&line)
+                && !on_progress(secs.min(total), total)
+            {
+                stopped = true;
+                let _ = child.kill();
+                break;
+            }
+        }
+        let status = child.wait().context("等 ffmpeg 结束失败")?;
+        let msg = errors.join().unwrap_or_default();
+        if stopped {
+            bail!("生成视频时停下了");
+        }
+        if !status.success() {
+            bail!("ffmpeg 生成视频出错：{}", msg.trim());
         }
         Ok(())
     }
+}
+
+/// ffmpeg `-progress` 的一行里已经编了多少秒（`out_time_us=…`，微秒）；别的行、还没有值（N/A）时返回 None。
+/// 刚开始可能是负数，按 0 算
+fn progress_secs(line: &str) -> Option<f64> {
+    let us: f64 = line.strip_prefix("out_time_us=")?.trim().parse().ok()?;
+    Some((us / 1e6).max(0.0))
 }
 
 /// 片段之间交叉溶解的秒数
@@ -300,6 +345,15 @@ mod tests {
         assert!(g.contains("[xv1][v2]xfade=transition=fade:duration=0.300:offset=17.300[xv2]"), "{g}");
         assert!(g.contains("[xa1][a2]acrossfade=d=0.300[xa2]"), "{g}");
         assert!(g.ends_with("[xa2]afade=t=in:st=0:d=0.500,afade=t=out:st=22.750:d=0.500[a]"), "{g}");
+    }
+
+    #[test]
+    fn progress_line() {
+        assert_eq!(progress_secs("out_time_us=49250000"), Some(49.25));
+        assert_eq!(progress_secs("out_time_us=-9223372036854775807"), Some(0.0));
+        assert_eq!(progress_secs("out_time_us=N/A"), None);
+        assert_eq!(progress_secs("out_time_ms=49250000"), None);
+        assert_eq!(progress_secs("progress=continue"), None);
     }
 
     #[test]
