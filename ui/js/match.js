@@ -4,7 +4,7 @@
 // 原来逐个勾片段的那套挪到「自定义」
 import * as api from "./api.js";
 import { resolve, t } from "./i18n.js";
-import { clock, copyButton, dim, el, heroIcon, heroName, heroPic, length, productName, sceneTags, span } from "./format.js";
+import { approxLength, clock, copyButton, dim, el, heroIcon, heroName, heroPic, length, productName, sceneTags, span } from "./format.js";
 import { settings, persist } from "./state.js";
 import { play, revealButton, videoTitle } from "./videos.js";
 import { downloadError } from "./downloads.js";
@@ -310,9 +310,11 @@ export async function showMatch(view, matchId, opts) {
     const secs = sel.reduce((a, c) => a + c.duration, 0);
     const est = sel.reduce((a, c) => a + c.estimated_secs, 0);
     const overwrite = sel.filter((c) => c.recorded).length;
-    summary.textContent = t("match.summary", {
-      n: sel.length, total: clips.length, secs: length(secs), minutes: (est / 60).toFixed(1),
-    }) + (overwrite ? t("match.overwrite", { n: overwrite }) : "");
+    // 一个都没勾时不写「成片 0.0s，约 0.0 分钟」（2026-12-07），和「推荐」一样提示去勾
+    summary.textContent = sel.length
+      ? t("match.summary", { n: sel.length, total: clips.length, secs: length(secs), minutes: (est / 60).toFixed(1) })
+        + (overwrite ? t("match.overwrite", { n: overwrite }) : "")
+      : t("match.summaryNone");
     // 「自定义」拼出来的统一叫自定义集锦（2026-11-18 起，「推荐」里才有击杀集锦、助攻集锦）
     compileLabel.hidden = sel.length < 2;
     compileName.textContent = t("match.compileName", { hero: heroName(current().hero), name: productName("custom") });
@@ -329,13 +331,15 @@ export async function showMatch(view, matchId, opts) {
     const card = (x) => {
       // 击杀集锦、助攻集锦（都太少时合成的高光集锦）按击杀、助攻次数说；高光时刻（同一种合成一个，2026-11-18 用户定）按次数说，只有一次就写时间
       const units = { kills: "product.unitKills", assists: "product.unitAssists", highlights: "product.unitKillsAssists" };
-      // 单位按总数选单复数（英文「All 1 kill」）
-      const unit = t(units[x.kind] ?? "product.unitMoments", { n: x.total });
+      // 单位按总数选单复数（英文「All 1 kill」）。高光时刻只说次数：英文「All 2 times」别扭，写「2 times」（2026-12-07）
+      const unit = units[x.kind] ? t(units[x.kind], { n: x.total }) : null;
+      const count = unit
+        ? t(x.picked < x.total ? "product.picked" : "product.all", { picked: x.picked, total: x.total, unit })
+        : t(x.picked < x.total ? "product.pickedMoments" : "product.allMoments", { picked: x.picked, total: x.total });
       // 左边说明，右边时长（2026-11-25 起分两边，原来用「·」连）
       const sub = [
-        el("span", {}, x.start != null ? t("product.at", { time: clock(x.start) })
-          : t(x.picked < x.total ? "product.picked" : "product.all", { picked: x.picked, total: x.total, unit })),
-        el("span", { class: "len" }, t("product.len", { len: length(x.duration) })),
+        el("span", {}, x.start != null ? t("product.at", { time: clock(x.start) }) : count),
+        el("span", { class: "len" }, t("product.len", { len: approxLength(x.duration) })),
       ];
       if (x.generated) {
         // 已生成（2026-11-18 用户定）：名字后面绿色「✓ 已生成」；右上角（没生成时放勾选框的地方）两个圆形按钮，
