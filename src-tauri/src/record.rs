@@ -401,6 +401,7 @@ pub async fn start_recording(
             match_id,
             game_mode: Some(r.game_mode),
             lobby_type: r.lobby_type,
+            league: r.league.clone(),
             player,
             hero: hero(player),
             player_name: r.players[player].name.clone(),

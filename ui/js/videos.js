@@ -120,7 +120,7 @@ function videoCard(v, nav) {
     // 左上角：视频内容（击杀集锦、三杀 16:40），金色，和片头上的视频类型一个颜色（2026-11-25 用户选的 B）；老的单段还有场景标签
     el("div", { class: "tags" }, el("span", { class: "kind-tag" }, [v.kind, v.when].filter(Boolean).join(" ")), v.clip ? sceneTags(v.clip) : null),
     // 右上角：模式标签（2026-12-01 从下面挪上来，给玩家名腾地方）
-    el("div", { class: "corner-mode" }, modeTag(m.game_mode, m.lobby_type)),
+    el("div", { class: "corner-mode" }, modeTag(m.game_mode, m.lobby_type, m.league)),
   );
   if (file.exists) {
     loadThumb(img, file.path);

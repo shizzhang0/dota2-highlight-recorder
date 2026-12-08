@@ -22,6 +22,9 @@ pub struct Run {
     /// 比赛类型（天梯 7 / 普通匹配 0……，`replay::Replay::lobby_type`）。2026-12-07 起才记
     #[serde(default)]
     pub lobby_type: Option<u32>,
+    /// 联赛（职业比赛）。2026-12-08 起才记；路人局为 None
+    #[serde(default)]
+    pub league: Option<replay::League>,
     pub player: usize,
     /// 英雄内部名（不带前缀）
     pub hero: String,
@@ -206,6 +209,8 @@ pub struct MatchRecord {
     game_mode: Option<i32>,
     /// 比赛类型（天梯 7 / 普通匹配 0……）；记录里没有（2026-12-07 之前录的）的全英雄选择读本地录像，读不到为 None
     lobby_type: Option<u32>,
+    /// 联赛（职业比赛）；记录里没有的（2026-12-08 之前录的、路人局）读本地录像的文件信息，录像不在为 None
+    league: Option<replay::League>,
     /// 录像还在本地（已录视频里没了的标「录像已删除」，2026-11-20 起）
     replay: bool,
     /// 最近一次录制的时间
@@ -316,10 +321,16 @@ fn summarize(match_id: u64, runs: &[&Run]) -> MatchRecord {
             .then(|| crate::matches::lobby_type(match_id))
             .flatten()
     });
+    // 只读文件信息，很快；路人局每次都会读一下（记录里 None 分不清是路人局还是旧记录）
+    let league = runs.iter().rev().find_map(|r| r.league.clone()).or_else(|| {
+        let dem = dem.as_deref().filter(|_| replay)?;
+        replay::peek(dem).ok()?.league
+    });
     MatchRecord {
         match_id,
         game_mode,
         lobby_type,
+        league,
         replay,
         last_time: runs.iter().map(|r| r.time).max().unwrap_or(0),
         players,
@@ -527,6 +538,7 @@ mod tests {
             match_id: 7,
             game_mode: None,
             lobby_type: None,
+            league: None,
             player,
             hero: "slark".into(),
             player_name: String::new(),

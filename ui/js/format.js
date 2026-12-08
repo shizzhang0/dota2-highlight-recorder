@@ -136,13 +136,47 @@ export function copyButton(text, title) {
 
 /** 比赛标签（比赛录像、高光视频），一场一个（2026-12-07 用户定）：天梯金色；普通匹配的全英雄选择写「普通匹配」蓝色；
  * 加速模式紫色；比赛类型读不到的全英雄选择照旧写模式名、蓝色；其他模式灰色。
+ * 联赛里的比赛（`league`，录像文件信息里有联赛 ID）写「职业比赛」玫红色（2026-12-08 用户要标出职业比赛）。
  * `lobby` 是录像里的比赛类型：7 = 天梯，0 = 普通匹配（`replay::LOBBY_RANKED`） */
-export function modeTag(mode, lobby) {
+export function modeTag(mode, lobby, league) {
+  if (league) return el("span", { class: "mode pro" }, t("mode.pro"));
   if (lobby === 7) return el("span", { class: "mode ranked" }, t("mode.ranked"));
   if (lobby === 0 && mode === 22) return el("span", { class: "mode all-pick" }, t("mode.unranked"));
   const name = modeName(mode);
   const color = mode === 23 ? " turbo" : mode === 22 || mode === 1 ? " all-pick" : "";
   return name && el("span", { class: `mode${color}` }, name);
+}
+
+/** 我不在场的比赛（比赛录像列表），代替原来的「未参与本场」（2026-12-08 用户提的）：
+ * 两边、人头比、胜负，例如「XG 胜 32 : 18 CyberHero 负」「天辉 负 18 : 32 夜魇 胜」。职业比赛写战队简称（ICxI），其他写天辉、夜魇；
+ * 队名灰色，放不下时省略，鼠标移上去看全名（Inner Circle x Insanity）。
+ * 胜负和我自己的比赛一样绿、红；比分白色不加粗、不上色。用户试过几种后定的（2026-12-08）：
+ * 赢的一方白色加粗、比分白色加粗、比分按阵营绿红都不合适，问题在只标了胜、输的一方什么都没有。
+ * `r` 是 `list_replays` 的一行；读不到比分为 null，录像里没写谁赢时不标胜负 */
+export function sidesTag(r) {
+  if (!r.team_kills) return null;
+  const [ta, tb] = r.league?.teams ?? [];
+  const teams = Boolean(ta && tb);
+  const names = teams ? [ta, tb] : [t("match.radiant"), t("match.dire")];
+  const side = (i) => {
+    const title = teams ? r.team_names?.[i] ?? names[i] : null;
+    const won = r.radiant_won == null ? null : r.radiant_won === (i === 0);
+    // 英文是 W / L，不用 Won / Lost：卡片里放不下，队名被挤成「Radi…」（2026-12-08 看英文界面时发现）
+    return [el("span", { class: "side", title }, names[i]),
+      won == null ? null : el("span", { class: `side-res ${won ? "win" : "lose"}` }, t(won ? "list.side.win" : "list.side.lose"))];
+  };
+  return el("span", { class: "sides" }, side(0), el("span", { class: "score" }, `${r.team_kills[0]} : ${r.team_kills[1]}`), side(1));
+}
+
+// 奖杯：比赛录像里我不在场的职业比赛，代替「?」，玫红色和「职业比赛」标签一样、底色还是灰的（2026-12-08 用户定；
+// 试过别的比赛也换成灰色眼睛，用户说还是问号好）
+const TROPHY = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 3h10v2h3v3a4 4 0 0 1-4 4h-.35A5 5 0 0 1 13 14.9V18h3v3H8v-3h3v-3.1A5 5 0 0 1 8.35 12H8a4 4 0 0 1-4-4V5h3V3zM6 7v1a2 2 0 0 0 1 1.73V7H6zm11 0v2.73A2 2 0 0 0 18 8V7h-1z"/></svg>';
+
+/** 职业比赛的奖杯图标：`big` = 卡片上的大图位置，否则是列表里的小图标位置 */
+export function proIcon(big = false) {
+  const e = el(big ? "div" : "span", { class: big ? "hero-pic hero-fallback pro" : "hero-icon hero-fallback pro" });
+  e.innerHTML = TROPHY;
+  return e;
 }
 
 // 赛后评选的图标：MVP 皇冠，荣誉提名星星（2026-11-16 用户选的「图标加文字、不要底色」）

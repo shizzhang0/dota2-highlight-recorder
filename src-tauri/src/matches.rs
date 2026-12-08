@@ -37,12 +37,21 @@ pub struct ReplayRow {
     modified: u64,
     /// 比赛开始时间（Unix 秒，录像里的结束时间减去录像时长，差不多是进游戏的时间）；读不了时为 null
     start_time: Option<u64>,
-    /// 录像时长（秒）；读不了时为 null
+    /// 比赛时长（秒）：开始到结束的游戏时间（`FinalState::duration`），读不到时用录像时长（多了选人和赛后）；都读不了为 null
     duration: Option<f32>,
     /// 游戏模式（DOTA_GameMode，22 = 全英雄选择，23 = 加速模式）；读不了时为 null
     game_mode: Option<i32>,
     /// 比赛类型（天梯 7 / 普通匹配 0……）：全英雄选择和我在的场次才读（跳到录像最后，和计分板一起），读不到为 null
     lobby_type: Option<u32>,
+    /// 联赛（职业比赛，录像文件信息里的联赛 ID 和两队简称，2026-12-08 起）；路人局为 null
+    league: Option<replay::League>,
+    /// 职业比赛两队的全名（`league` 里是简称），鼠标移到队名上显示；路人局或读不到为 null
+    team_names: Option<[String; 2]>,
+    /// 天辉、夜魇的人头比分（和游戏里顶上的一样，`FinalState::team_kills`）；读不到为 null。
+    /// 我不在场的比赛代替「未参与本场」显示（2026-12-08 用户提的）
+    team_kills: Option<[u32; 2]>,
+    /// 天辉赢了为 true、夜魇赢了为 false，录像里没写为 null
+    radiant_won: Option<bool>,
     /// 我（`account::me`，默认是 Steam 当前账号）在这场玩的英雄，不在这场为 null
     my_hero: Option<String>,
     my_won: Option<bool>,
@@ -84,12 +93,17 @@ fn awards(path: &std::path::Path, match_id: u64, modified: u64) -> Option<Awards
     Some(a)
 }
 
-/// 本地录像的比赛类型（天梯 / 普通匹配……），录像不在或读不到为 None；和首页列表共用缓存
-pub fn lobby_type(match_id: u64) -> Option<u32> {
+/// 本地录像结尾读到的计分板、比赛类型、比分和时长，录像不在或读不到为 None；和首页列表共用缓存
+fn final_of(match_id: u64) -> Option<replay::FinalState> {
     let path = replays_dir().ok()?.join(format!("{match_id}.dem"));
     let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
     let modified = modified.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    final_state(&path, match_id, modified)?.lobby_type
+    final_state(&path, match_id, modified)
+}
+
+/// 本地录像的比赛类型（天梯 / 普通匹配……），录像不在或读不到为 None
+pub fn lobby_type(match_id: u64) -> Option<u32> {
+    final_of(match_id)?.lobby_type
 }
 
 // 要读每场的计分板，放到后台线程跑，别卡住界面
@@ -111,6 +125,10 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                 duration: None,
                 game_mode: None,
                 lobby_type: None,
+                league: None,
+                team_names: None,
+                team_kills: None,
+                radiant_won: None,
                 my_hero: None,
                 my_won: None,
                 my_score: None,
@@ -121,13 +139,18 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                 Ok(s) => {
                     row.duration = Some(s.playback_time);
                     row.game_mode = Some(s.game_mode);
+                    row.league = s.league.clone();
                     row.start_time = (s.end_time > 0).then(|| (s.end_time as u64).saturating_sub(s.playback_time as u64));
                     let mine = me.and_then(|id| s.players.iter().find(|p| p.account_id == id));
-                    // 全英雄选择要分天梯和普通匹配（2026-12-07）；我在的场次本来就要读计分板，顺带拿到
-                    let fin = (mine.is_some() || s.game_mode == GAME_MODE_ALL_PICK)
-                        .then(|| final_state(&f.path, f.match_id, modified))
-                        .flatten();
+                    // 计分板每场都读（一场约 0.1 秒，有缓存）：我在的场次要我的战绩，全英雄选择要分天梯和普通匹配（2026-12-07），
+                    // 我不在的场次要两队人头比（2026-12-08）
+                    let fin = final_state(&f.path, f.match_id, modified);
+                    // 时长用比赛的游戏时间：原来是录像时长，多了选人和赛后，职业比赛差得多（2026-12-08，GL 对 ICxI 显示 53 分钟，实际 25 分半）
+                    row.duration = fin.as_ref().and_then(|b| b.duration).or(row.duration);
                     row.lobby_type = fin.as_ref().and_then(|b| b.lobby_type);
+                    row.radiant_won = matches!(s.winner, 2 | 3).then_some(s.winner == 2);
+                    row.team_kills = fin.as_ref().and_then(|b| b.team_kills);
+                    row.team_names = fin.as_ref().filter(|_| s.league.is_some()).and_then(|b| b.team_names.clone());
                     if let Some(p) = mine {
                         row.my_hero = Some(hero(&p.hero));
                         row.my_won = Some(p.team == s.winner);
@@ -345,7 +368,8 @@ pub struct MatchInfo {
 pub async fn open_match(match_id: u64) -> Result<MatchInfo, String> {
     let r = parsed(match_id).await?;
     let me = crate::account::me();
-    let board = replay::scoreboard(replays_dir()?.join(format!("{match_id}.dem"))).ok();
+    let fin = final_of(match_id);
+    let board = fin.as_ref().map(|f| f.scores.clone());
     let players: Vec<PlayerRow> = r
         .players
         .iter()
@@ -366,7 +390,8 @@ pub async fn open_match(match_id: u64) -> Result<MatchInfo, String> {
     let winner = replay::peek(replays_dir()?.join(format!("{match_id}.dem"))).ok().map(|s| s.winner);
     Ok(MatchInfo {
         match_id,
-        duration: r.clock.last().map_or(0.0, |c| c.game_time),
+        // 和列表一样用比赛结束时的游戏时间：录像最后的时钟还多了赛后（2026-12-08，ICxI 对 FL 比赛页 51:19，实际 35:54）
+        duration: fin.and_then(|f| f.duration).or_else(|| r.clock.last().map(|c| c.game_time)).unwrap_or(0.0),
         radiant_won: winner.map(|w| w == 2),
         me: players.iter().find(|p| p.is_me).map(|p| p.id),
         players,

@@ -412,9 +412,21 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .match-row .pick { position: static; opacity: 1; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .match-row .id { font: 600 15px var(--num); }
 .match-row .hero { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.match-row .hero.wide { grid-column: span 4; }
 .match-row .res { font-size: 13px; font-weight: 600; }
 .match-row .kda { color: var(--text); }
+/* 我不在场的比赛：两边、人头比、胜负（2026-12-08）。队名灰色，后面跟绿「胜」或红「负」（颜色在 .win / .lose），
+   比分白色不加粗（用户定，见 format.js sidesTag）：数字字体 Bahnschrift 的常规体（400）看着就偏粗、和战绩差不多，用细体 300
+   （没有 350 这一档，350 和 400 一样）。队名放不下时各自省略，比分和胜负不缩，总能看到 */
+.sides { display: flex; align-items: center; min-width: 0; }
+.sides .side { min-width: 1.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.sides .side-res { flex: none; margin-left: 5px; font-size: 12px; font-weight: 600; }
+.sides .score { flex: none; margin: 0 10px; font: 300 14px var(--num); color: var(--text); }
 .match-card .hero-fallback.unknown { font: 600 44px var(--num); }
+/* 职业比赛（2026-12-08）：我不在场时「?」换成玫红奖杯（灰底），和「职业比赛」标签一个颜色 */
+.hero-fallback.pro { color: #ec8fbb; }
+.hero-icon.hero-fallback.pro svg { width: 16px; height: 16px; }
+.match-card .hero-fallback.pro svg { width: 52px; height: 52px; }
 .match-card .hero .kda { font-family: var(--num); color: var(--text); }
 .match-row .rec { font-size: 12px; padding: 1px 8px; border-radius: 3px; border: 1px solid rgba(91, 176, 127, .55); color: var(--radiant); white-space: nowrap; }
 /* 比赛标签：天梯金色，普通匹配（全英雄选择）蓝色，加速模式紫色，其他灰色（2026-12-07 用户定） */
@@ -422,6 +434,7 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .mode.ranked { border-color: #6b4a1c; background: #2a2014; color: #e5b267; }
 .mode.turbo { border-color: #4a3d73; background: #1e1a2e; color: #b9a6f0; }
 .mode.all-pick { border-color: #24476b; background: #141f2b; color: #86b6e6; }
+.mode.pro { border-color: #6b2a4a; background: #2a141f; color: #ec8fbb; }
 .match-card .line .mode { flex: none; }
 /* 赛后评选：图标加文字，不要底色。MVP 金色，荣誉提名银色（2026-11-16） */
 .award { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; white-space: nowrap; }
@@ -546,6 +559,7 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .vid .th .corner-mode .mode.ranked { background: rgba(42, 32, 20, .92); }
 .vid .th .corner-mode .mode.turbo { background: rgba(30, 26, 46, .92); }
 .vid .th .corner-mode .mode.all-pick { background: rgba(20, 31, 43, .92); }
+.vid .th .corner-mode .mode.pro { background: rgba(42, 20, 31, .92); }
 .vid .th .gone { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
 /* 缩略图下面：头像跨两行，右边 2×2 四角对齐（2026-12-01 用户选的 ⑥）：英雄名 | 比赛 ID / 玩家名 | 文件夹、删除。
    整块点了去比赛页，悬停时整块铺浅底，鼠标在文件夹、删除上时不铺 */
