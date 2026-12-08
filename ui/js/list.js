@@ -3,7 +3,7 @@
 // 不查 OpenDota 的玩家比赛列表：它会落后几个月（2026-10-27 实测），按比赛查才可靠
 import * as api from "./api.js";
 import { t } from "./i18n.js";
-import { awardTag, clock, date, el, heroIcon, heroName, heroPic, modeTag, proIcon, sidesTag } from "./format.js";
+import { awardTag, clock, date, el, heroIcon, heroName, heroPic, kindIcon, lineupPic, modeTag, sidesTag } from "./format.js";
 import * as downloads from "./downloads.js";
 
 // 卡片还是列表：记在本机浏览器存储里（只是个人习惯，丢了就回到卡片）
@@ -234,7 +234,8 @@ export async function showHome(view, dialog, { openMatch }) {
       const pickCell = el("label", { class: "pick-cell", title: t("home.pick") }, box);
       pickCell.addEventListener("click", (e) => e.stopPropagation());
       const result = mine ? el("span", { class: `res ${r.my_won ? "win" : "lose"}` }, t(r.my_won ? "list.win" : "list.lose")) : null;
-      // 不在这场：两边、人头比、谁赢了（2026-12-08，职业比赛写队名、图标换成奖杯）；读不到计分板才写「未参与本场」
+      // 不在这场：两边、人头比、谁赢了（2026-12-08，职业比赛写队名）；读不到计分板才写「未参与本场」。
+      // 图片：卡片放两队阵容，列表小图标按比赛类型（format.js lineupPic、kindIcon）；「?」只留给读不到的录像
       const sides = mine || r.error ? null : sidesTag(r);
       const heroLine = mine ? heroName(r.my_hero) : r.error ? el("span", { class: "error", title: r.error }, t("list.unreadable")) : sides ?? t("home.notMe");
       // 我的击杀 / 死亡 / 助攻（终场计分板）；不在这场就空着
@@ -242,7 +243,7 @@ export async function showHome(view, dialog, { openMatch }) {
       // 列表：一行一场，小图标
       const card = viewMode === "list"
         ? el("div", { class: `match-row${box.checked ? " picked" : ""}`, onclick: () => openMatch(r.match_id) },
-          mine ? heroIcon(r.my_hero) : r.league ? proIcon() : el("span", { class: "hero-icon hero-fallback" }, "?"),
+          mine ? heroIcon(r.my_hero) : r.error ? el("span", { class: "hero-icon hero-fallback" }, "?") : kindIcon(r.game_mode, r.lobby_type, r.league),
           el("span", { class: "id" }, String(r.match_id)),
           el("span", {}, modeTag(r.game_mode, r.lobby_type, r.league)),
           // 不在这场时战绩、MVP、胜负三列是空的，两边那一格占过去，长队名少省略（2026-12-08）
@@ -257,7 +258,7 @@ export async function showHome(view, dialog, { openMatch }) {
           el("span", {}, recorded.has(r.match_id) ? el("span", { class: "rec" }, t("home.recorded", { n: recorded.get(r.match_id) })) : ""))
         : el("div", { class: `match-card${box.checked ? " picked" : ""}`, onclick: () => openMatch(r.match_id) },
         el("div", { class: "pic" },
-          mine ? heroPic(r.my_hero) : r.error ? el("div", { class: "hero-pic hero-fallback" }, t("list.unreadable")) : r.league ? proIcon(true) : el("div", { class: "hero-pic hero-fallback unknown" }, "?"),
+          mine ? heroPic(r.my_hero) : r.error ? el("div", { class: "hero-pic hero-fallback" }, t("list.unreadable")) : r.lineup ? lineupPic(r) : kindIcon(r.game_mode, r.lobby_type, r.league, true),
           mine ? el("span", { class: `res ${r.my_won ? "win" : "lose"}` }, t(r.my_won ? "list.win" : "list.lose")) : null,
           recorded.has(r.match_id) ? el("span", { class: "rec" }, t("home.recorded", { n: recorded.get(r.match_id) })) : null,
         ),
