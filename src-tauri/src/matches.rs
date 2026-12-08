@@ -52,6 +52,9 @@ pub struct ReplayRow {
     team_kills: Option<[u32; 2]>,
     /// 天辉赢了为 true、夜魇赢了为 false，录像里没写为 null
     radiant_won: Option<bool>,
+    /// 两队的英雄（天辉, 夜魇；内部名去掉前缀，按玩家序号），录像文件信息里就有、不用多读。
+    /// 我不在这场时卡片大图放两队阵容（2026-12-08 用户定），我在这场或读不到为 null；没选英雄的玩家不算
+    lineup: Option<[Vec<String>; 2]>,
     /// 我（`account::me`，默认是 Steam 当前账号）在这场玩的英雄，不在这场为 null
     my_hero: Option<String>,
     my_won: Option<bool>,
@@ -129,6 +132,7 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                 team_names: None,
                 team_kills: None,
                 radiant_won: None,
+                lineup: None,
                 my_hero: None,
                 my_won: None,
                 my_score: None,
@@ -151,6 +155,10 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                     row.radiant_won = matches!(s.winner, 2 | 3).then_some(s.winner == 2);
                     row.team_kills = fin.as_ref().and_then(|b| b.team_kills);
                     row.team_names = fin.as_ref().filter(|_| s.league.is_some()).and_then(|b| b.team_names.clone());
+                    let side = |team: i32| -> Vec<String> {
+                        s.players.iter().filter(|p| p.team == team && !p.hero.is_empty()).map(|p| hero(&p.hero)).collect()
+                    };
+                    row.lineup = Some([side(2), side(3)]).filter(|[r, d]| mine.is_none() && !(r.is_empty() && d.is_empty()));
                     if let Some(p) = mine {
                         row.my_hero = Some(hero(&p.hero));
                         row.my_won = Some(p.team == s.winner);
@@ -359,6 +367,14 @@ pub struct MatchInfo {
     /// 游戏时长（秒，号角起算）
     duration: f32,
     radiant_won: Option<bool>,
+    /// 标题行的比赛标签（和列表一样：天梯比赛、加速模式、职业比赛……，2026-12-08 用户要的）
+    game_mode: i32,
+    lobby_type: Option<u32>,
+    league: Option<replay::League>,
+    /// 两边的人头比分（天辉, 夜魇），放在两队英雄左边（2026-12-08 用户定）；读不到为 null
+    team_kills: Option<[u32; 2]>,
+    /// 职业比赛两队的全名，比赛页标题行最右边显示（2026-12-08 用户定）；路人局或读不到为 null
+    team_names: Option<[String; 2]>,
     players: Vec<PlayerRow>,
     /// 默认选中的玩家：我在这场就是我，否则 null
     me: Option<usize>,
@@ -388,11 +404,17 @@ pub async fn open_match(match_id: u64) -> Result<MatchInfo, String> {
         })
         .collect();
     let winner = replay::peek(replays_dir()?.join(format!("{match_id}.dem"))).ok().map(|s| s.winner);
+    let fin = fin.as_ref();
     Ok(MatchInfo {
         match_id,
         // 和列表一样用比赛结束时的游戏时间：录像最后的时钟还多了赛后（2026-12-08，ICxI 对 FL 比赛页 51:19，实际 35:54）
         duration: fin.and_then(|f| f.duration).or_else(|| r.clock.last().map(|c| c.game_time)).unwrap_or(0.0),
         radiant_won: winner.map(|w| w == 2),
+        game_mode: r.game_mode,
+        lobby_type: fin.and_then(|f| f.lobby_type).or(r.lobby_type),
+        league: r.league.clone(),
+        team_kills: fin.and_then(|f| f.team_kills),
+        team_names: fin.filter(|_| r.league.is_some()).and_then(|f| f.team_names.clone()),
         me: players.iter().find(|p| p.is_me).map(|p| p.id),
         players,
     })

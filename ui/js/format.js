@@ -134,17 +134,24 @@ export function copyButton(text, title) {
   return b;
 }
 
-/** 比赛标签（比赛录像、高光视频），一场一个（2026-12-07 用户定）：天梯金色；普通匹配的全英雄选择写「普通匹配」蓝色；
+/** 比赛标签（比赛录像、高光视频），一场一个（2026-12-07 用户定）：天梯金色，写「天梯比赛」（2026-12-08 用户：两个字孤零零的，
+ * 和职业比赛、普通匹配一样四个字；名字是游戏里的 DOTA_lobby_type_name_ranked）；普通匹配的全英雄选择写「普通匹配」蓝色；
  * 加速模式紫色；比赛类型读不到的全英雄选择照旧写模式名、蓝色；其他模式灰色。
  * 联赛里的比赛（`league`，录像文件信息里有联赛 ID）写「职业比赛」玫红色（2026-12-08 用户要标出职业比赛）。
  * `lobby` 是录像里的比赛类型：7 = 天梯，0 = 普通匹配（`replay::LOBBY_RANKED`） */
 export function modeTag(mode, lobby, league) {
-  if (league) return el("span", { class: "mode pro" }, t("mode.pro"));
-  if (lobby === 7) return el("span", { class: "mode ranked" }, t("mode.ranked"));
-  if (lobby === 0 && mode === 22) return el("span", { class: "mode all-pick" }, t("mode.unranked"));
-  const name = modeName(mode);
-  const color = mode === 23 ? " turbo" : mode === 22 || mode === 1 ? " all-pick" : "";
-  return name && el("span", { class: `mode${color}` }, name);
+  const kind = modeKind(mode, lobby, league);
+  const name = kind === "pro" ? t("mode.pro") : kind === "ranked" ? t("mode.ranked") : lobby === 0 && mode === 22 ? t("mode.unranked") : modeName(mode);
+  return name && el("span", { class: kind ? `mode ${kind}` : "mode" }, name);
+}
+
+/** 比赛分哪一类，比赛标签的颜色和列表小图标（`kindIcon`）都按它：
+ * "pro" 职业比赛、"ranked" 天梯、"turbo" 加速模式、"all-pick" 全英雄选择（普通匹配），其他模式为 "" */
+function modeKind(mode, lobby, league) {
+  if (league) return "pro";
+  if (lobby === 7) return "ranked";
+  if (mode === 23) return "turbo";
+  return mode === 22 || mode === 1 ? "all-pick" : "";
 }
 
 /** 我不在场的比赛（比赛录像列表），代替原来的「未参与本场」（2026-12-08 用户提的）：
@@ -168,15 +175,36 @@ export function sidesTag(r) {
   return el("span", { class: "sides" }, side(0), el("span", { class: "score" }, `${r.team_kills[0]} : ${r.team_kills[1]}`), side(1));
 }
 
-// 奖杯：比赛录像里我不在场的职业比赛，代替「?」，玫红色和「职业比赛」标签一样、底色还是灰的（2026-12-08 用户定；
-// 试过别的比赛也换成灰色眼睛，用户说还是问号好）
-const TROPHY = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 3h10v2h3v3a4 4 0 0 1-4 4h-.35A5 5 0 0 1 13 14.9V18h3v3H8v-3h3v-3.1A5 5 0 0 1 8.35 12H8a4 4 0 0 1-4-4V5h3V3zM6 7v1a2 2 0 0 0 1 1.73V7H6zm11 0v2.73A2 2 0 0 0 18 8V7h-1z"/></svg>';
+// 我不在场的比赛在列表里的小图标：按比赛类型一个图形，颜色和比赛标签一样、底色是灰的（2026-12-08 用户定）：
+// 职业比赛奖杯、天梯奖牌、普通匹配双剑、加速模式闪电、其他模式四方格。「?」只留给读不到的录像和还没有图的新英雄。
+// 双剑最早画成两道斜线，小图标里像「✕」（关闭、失败），加了护手和剑柄。卡片没有阵容（`lineupPic`）时也拿它当大图
+const SWORD = '<path d="M12 1.2l1.5 2.6V14.6h-3V3.8z"/><rect x="7.6" y="14.6" width="8.8" height="2" rx="1"/><rect x="11" y="16.6" width="2" height="3.6"/><circle cx="12" cy="21.4" r="1.4"/>';
+const KIND_ICONS = {
+  pro: '<path d="M7 3h10v2h3v3a4 4 0 0 1-4 4h-.35A5 5 0 0 1 13 14.9V18h3v3H8v-3h3v-3.1A5 5 0 0 1 8.35 12H8a4 4 0 0 1-4-4V5h3V3zM6 7v1a2 2 0 0 0 1 1.73V7H6zm11 0v2.73A2 2 0 0 0 18 8V7h-1z"/>',
+  ranked: '<path d="M6 1.5h4l2.6 5.2-2.3 1.7zM18 1.5h-4l-2.6 5.2 2.3 1.7z"/><path fill-rule="evenodd" d="M12 8.3a6.9 6.9 0 1 0 0 13.8a6.9 6.9 0 1 0 0-13.8zM12 11.8l.82 2.27 2.41.08-1.9 1.48.67 2.32L12 16.6l-2 1.35.67-2.32-1.9-1.48 2.41-.08z"/>',
+  "all-pick": `<g transform="rotate(45 12 12)">${SWORD}</g><g transform="rotate(-45 12 12)">${SWORD}</g>`,
+  turbo: '<path d="M14 1.5L4.5 13.5h6.2L9.5 22.5l10-12.5h-6.3z"/>',
+  "": '<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/>',
+};
 
-/** 职业比赛的奖杯图标：`big` = 卡片上的大图位置，否则是列表里的小图标位置 */
-export function proIcon(big = false) {
-  const e = el(big ? "div" : "span", { class: big ? "hero-pic hero-fallback pro" : "hero-icon hero-fallback pro" });
-  e.innerHTML = TROPHY;
+/** 比赛类型的图标（参数同 `modeTag`）：`big` = 卡片上的大图位置，否则是列表里的小图标位置 */
+export function kindIcon(mode, lobby, league, big = false) {
+  const kind = modeKind(mode, lobby, league);
+  const e = el(big ? "div" : "span", { class: `${big ? "hero-pic" : "hero-icon"} hero-fallback kind ${kind || "other"}` });
+  e.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${KIND_ICONS[kind]}</svg>`;
   return e;
+}
+
+/** 两队阵容，我不在场的比赛卡片大图（2026-12-08 用户定，代替「?」和奖杯）：上排天辉、下排夜魇，和下面「天辉 胜 49 : 22 夜魇 负」同一顺序；
+ * 输的一排压暗，录像里没写谁赢就都不压。一排有几个英雄就平分几格，还没有图的新英雄那格是「?」。`r` 是 `list_replays` 的一行 */
+export function lineupPic(r) {
+  const cell = (id) => {
+    const img = el("img", { src: `${HERO_IMG}${id}.webp`, alt: heroName(id), title: heroName(id), loading: "lazy" });
+    img.addEventListener("error", () => img.replaceWith(el("span", { class: "hero-fallback", title: heroName(id) }, "?")), { once: true });
+    return img;
+  };
+  const row = (heroes, radiant) => el("div", { class: r.radiant_won != null && r.radiant_won !== radiant ? "row lose" : "row" }, heroes.map(cell));
+  return el("div", { class: "hero-pic lineup" }, row(r.lineup[0], true), row(r.lineup[1], false));
 }
 
 // 赛后评选的图标：MVP 皇冠，荣誉提名星星（2026-11-16 用户选的「图标加文字、不要底色」）

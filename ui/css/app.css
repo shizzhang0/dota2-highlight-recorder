@@ -331,7 +331,8 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 
 /* 页面标题：大号数字字体 */
 .page-head { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
-.page-head h1 { margin: 0; font: 600 26px var(--num); letter-spacing: .5px; }
+/* 数字等宽：不然比赛 ID 里「1」多的窄一截，后面的比赛标签、胜负换一场就挪几像素（2026-12-08 用户要职业、路人比赛页除了战队名其他位置都不变） */
+.page-head h1 { margin: 0; font: 600 26px var(--num); letter-spacing: .5px; font-variant-numeric: tabular-nums; }
 .page-head .meta { color: var(--muted); font-family: var(--num); }
 /* 复制按钮（比赛页标题旁）：只有图标，平时灰色，复制好了变绿对勾 */
 .copy-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; margin-left: -8px; align-self: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
@@ -342,10 +343,14 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .hk-kind { color: #f0c35a; margin-left: 8px; }
 .hk-when { color: var(--muted); margin-left: 8px; font-weight: 400; font-family: var(--num); }
 .dim { color: var(--muted); font-weight: 400; margin-left: 12px; }
-/* 比赛页标题旁的胜负标签：天辉胜利绿、夜魇胜利红 */
-.result-tag { display: inline-block; margin-left: 12px; padding: 0 8px; border: 1px solid currentColor; border-radius: 3px; font: 600 12px/18px "Segoe UI", sans-serif; vertical-align: 2px; }
-.result-tag.win { background: rgba(91, 176, 127, .12); }
-.result-tag.lose { background: rgba(212, 103, 92, .12); }
+/* 比赛页标题旁的胜负：天辉胜利绿、夜魇胜利红。2026-11-25 起是带框的标签；2026-12-08 标题行加了比赛标签（天梯比赛……），
+   两个框挨着分不出主次（用户提的），胜负改成只上色的粗体字，和列表里的「胜」「负」一样不带框 */
+.result-tag { margin-left: 12px; font: 600 14px "Segoe UI", sans-serif; }
+/* 职业比赛标题行最右边的「Xtreme Gaming vs CyberHero」：两队全名白字常规粗细，vs 灰色小一号；名字太长就各自省略。
+   flex-basis 0 再撑满剩下的宽度、内容靠右：再长也不会折到第二行把下面挤下去 */
+.page-head .vs { display: inline-flex; flex: 1 1 0; justify-content: flex-end; align-items: baseline; gap: 8px; min-width: 0; font-size: 15px; color: var(--text); }
+.page-head .vs span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.page-head .vs i { flex: none; font-style: normal; font-size: 12px; color: var(--muted); }
 /* 比赛页高光标题：英雄名后面灰色小一号的玩家名 */
 .hero-head .dim { font-size: 14px; margin-left: 10px; }
 /* 录制页标题旁：英雄名亮，后面几项灰色，用间距分开 */
@@ -417,16 +422,27 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .match-row .kda { color: var(--text); }
 /* 我不在场的比赛：两边、人头比、胜负（2026-12-08）。队名灰色，后面跟绿「胜」或红「负」（颜色在 .win / .lose），
    比分白色不加粗（用户定，见 format.js sidesTag）：数字字体 Bahnschrift 的常规体（400）看着就偏粗、和战绩差不多，用细体 300
-   （没有 350 这一档，350 和 400 一样）。队名放不下时各自省略，比分和胜负不缩，总能看到 */
+   （没有 350 这一档，350 和 400 一样）。队名放不下时各自省略，比分和胜负不缩，总能看到。
+   队名最少留 1.5em（长名缩的时候 XG 这种短名不被挤成「X…」），但不能比名字本身宽，不然 FL、GL 后面的「胜」会空出一大截；
+   calc-size 不认的旧 WebView2 退回 0 */
 .sides { display: flex; align-items: center; min-width: 0; }
-.sides .side { min-width: 1.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.sides .side { min-width: 0; min-width: calc-size(max-content, min(size, 1.5em)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .sides .side-res { flex: none; margin-left: 5px; font-size: 12px; font-weight: 600; }
 .sides .score { flex: none; margin: 0 10px; font: 300 14px var(--num); color: var(--text); }
-.match-card .hero-fallback.unknown { font: 600 44px var(--num); }
-/* 职业比赛（2026-12-08）：我不在场时「?」换成玫红奖杯（灰底），和「职业比赛」标签一个颜色 */
-.hero-fallback.pro { color: #ec8fbb; }
-.hero-icon.hero-fallback.pro svg { width: 16px; height: 16px; }
-.match-card .hero-fallback.pro svg { width: 52px; height: 52px; }
+/* 我不在场的比赛（2026-12-08 用户定）：列表小图标按比赛类型（format.js kindIcon），灰底、颜色和比赛标签（.mode.*）一样，其他模式灰色 */
+.hero-fallback.kind.pro { color: #ec8fbb; }
+.hero-fallback.kind.ranked { color: #e5b267; }
+.hero-fallback.kind.all-pick { color: #86b6e6; }
+.hero-fallback.kind.turbo { color: #b9a6f0; }
+.hero-icon.hero-fallback.kind svg { width: 16px; height: 16px; }
+.match-card .hero-fallback.kind svg { width: 52px; height: 52px; }
+/* 卡片大图是两队阵容（lineupPic）：上排天辉、下排夜魇，格子之间 2px 缝，输的一排压暗 */
+.match-card .pic .lineup { display: grid; grid-template-rows: 1fr 1fr; gap: 2px; background: var(--panel); }
+.lineup .row { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px; min-height: 0; }
+.lineup .row > * { width: 100%; height: 100%; min-height: 0; }
+.lineup img { display: block; object-fit: cover; object-position: center 30%; }
+.lineup .hero-fallback { display: grid; font: 600 24px var(--num); }
+.lineup .lose > * { filter: grayscale(.75) brightness(.42); }
 .match-card .hero .kda { font-family: var(--num); color: var(--text); }
 .match-row .rec { font-size: 12px; padding: 1px 8px; border-radius: 3px; border: 1px solid rgba(91, 176, 127, .55); color: var(--radiant); white-space: nowrap; }
 /* 比赛标签：天梯金色，普通匹配（全英雄选择）蓝色，加速模式紫色，其他灰色（2026-12-07 用户定） */
@@ -451,8 +467,13 @@ button.back { border: 0; background: none; color: var(--muted); padding: 0; marg
 button.back:hover:not(:disabled) { background: none; color: var(--text); }
 
 /* 比赛页：十个英雄 */
-.teams { display: grid; grid-template-columns: 54px repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
-.teams .side { align-self: center; font-size: 13px; }
+.teams { position: relative; display: grid; grid-template-columns: 78px repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+.teams .side { align-self: center; min-width: 0; font-size: 13px; }
+/* 左边的记分牌（2026-12-08 用户定）：比分大号细体白字（和列表里的比分一样不加粗、不上色），下面天辉 / 夜魇；
+   比赛时长在两行中间（绝对定位，不占格子）。职业比赛也一样，战队名在标题行最右边（.page-head .vs） */
+.teams .side .score { margin-bottom: 4px; font: 300 34px/1 var(--num); color: var(--text); }
+.teams .side .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.teams .clock { position: absolute; left: 0; top: 50%; width: 78px; transform: translateY(-50%); font: 15px var(--num); color: var(--muted); }
 .teams .side.radiant { color: var(--radiant); }
 .teams .side.dire { color: var(--dire); }
 .hero-card { position: relative; padding: 0; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }

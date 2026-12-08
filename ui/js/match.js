@@ -4,7 +4,7 @@
 // 原来逐个勾片段的那套挪到「自定义」
 import * as api from "./api.js";
 import { resolve, t } from "./i18n.js";
-import { approxLength, clock, copyButton, dim, el, heroIcon, heroName, heroPic, length, productName, sceneTags, span } from "./format.js";
+import { approxLength, clock, copyButton, dim, el, heroIcon, heroName, heroPic, length, modeTag, productName, sceneTags, span } from "./format.js";
 import { settings, persist } from "./state.js";
 import { play, revealButton, videoTitle } from "./videos.js";
 import { downloadError } from "./downloads.js";
@@ -169,10 +169,14 @@ export async function showMatch(view, matchId, opts) {
     renderClips();
   });
 
-  /** 十个英雄：天辉一行、夜魇一行，点卡片换人 */
+  /** 十个英雄：天辉一行、夜魇一行，点卡片换人。
+   * 每行左边像游戏里的记分牌（2026-12-08 用户定）：上面是这队的人头比分、下面是天辉 / 夜魇，比赛时长在两队中间；胜负在标题行。
+   * 职业比赛也一样（试过把天辉、夜魇换成 XG、在下面加一行战队简称，用户都不要）：战队名只在标题行。读不到比分就只有天辉、夜魇 */
   function renderPlayers() {
-    const team = (id, cls, label) => [
-      el("div", { class: `side ${cls}` }, label),
+    const team = (id, cls, i) => [
+      el("div", { class: `side ${cls}` },
+        info.team_kills ? el("div", { class: "score" }, String(info.team_kills[i])) : null,
+        el("div", { class: "name" }, t(i ? "match.dire" : "match.radiant"))),
       ...info.players.filter((p) => p.team === id).map((p) =>
         el("button", { type: "button", class: `hero-card${p.id === player ? " selected" : ""}`, title: heroName(p.hero), onclick: () => pick(p.id) },
           p.is_me ? el("span", { class: "me-tag" }, t("match.you")) : null,
@@ -180,7 +184,7 @@ export async function showMatch(view, matchId, opts) {
           el("div", { class: "who" }, el("span", {}, p.name), el("span", { class: "kd", title: t("home.kda") }, `${p.kills} / ${p.deaths} / ${p.assists}`)),
         )),
     ];
-    playersBox.replaceChildren(...team(2, "radiant", t("match.radiant")), ...team(3, "dire", t("match.dire")));
+    playersBox.replaceChildren(...team(2, "radiant", 0), ...team(3, "dire", 1), el("div", { class: "clock" }, clock(info.duration)));
   }
 
   function toggle(index) {
@@ -479,6 +483,16 @@ export async function showMatch(view, matchId, opts) {
     );
   }
 
+  const teamsLine = () => {
+    const [ta, tb] = info.league?.teams ?? [];
+    if (!ta || !tb) return null;
+    // 全名（m_szTeamname，「Xtreme Gaming」）；读不到全名就用简称。简称和全名不一样才放进 title（XG），一样的（CyberHero）不重复提示
+    const name = (i) => {
+      const tag = [ta, tb][i], full = info.team_names?.[i] || tag;
+      return el("span", full === tag ? {} : { title: tag }, full);
+    };
+    return el("span", { class: "vs" }, name(0), el("i", {}, "vs"), name(1));
+  };
   const result = info.radiant_won == null ? "" : el("span", { class: `result-tag ${info.radiant_won ? "win" : "lose"}` }, t(info.radiant_won ? "match.radiantWon" : "match.direWon"));
   // 返回固定在顶部，翻到下面也能点；鼠标侧键的"后退"也返回（2026-11-16 用户：不要滚回顶上再点）
   const backBar = el("div", { class: "back-bar" }, el("button", { type: "button", class: "back", onclick: back }, backLabel));
@@ -510,8 +524,14 @@ export async function showMatch(view, matchId, opts) {
       el("h1", {}, t("match.title", { id: info.match_id })),
       // 比赛 ID 旁的复制按钮（2026-12-02 用户要的），复制的只是那串数字
       copyButton(String(info.match_id), t("match.copyId")),
-      // 时长和胜负标签（2026-11-25 起胜负是标签，原来「48:04 · 天辉胜利」）。原来最后还有「版本 6972」（录像的构建号），用户看不懂，2026-11-19 去掉
-      el("span", { class: "meta" }, clock(info.duration), result),
+      // 比赛标签，和列表、卡片上的一样（2026-12-08 用户要的）
+      modeTag(info.game_mode, info.lobby_type, info.league),
+      // 胜负（2026-11-25 起是标签，原来「48:04 · 天辉胜利」；2026-12-08 不带框了）。时长 2026-12-08 挪到两队比分中间（renderPlayers）。
+      // 原来最后还有「版本 6972」（录像的构建号），用户看不懂，2026-11-19 去掉
+      el("span", { class: "meta" }, result),
+      // 职业比赛：两队全名「Xtreme Gaming vs CyberHero」（天辉在前，和下面上排天辉、下排夜魇一个顺序），鼠标移上去看简称。
+      // 靠标题行最右边：职业和路人只差这一样，前面的东西位置都不变（2026-12-08 用户定）
+      teamsLine(),
     ),
     playersBox,
     highlight,
