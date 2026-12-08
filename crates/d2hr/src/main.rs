@@ -231,6 +231,7 @@ fn run() -> Result<()> {
                 gsi_port,
                 quit,
                 camera,
+                music: None,
                 block_input: !allow_input,
                 return_focus: true,
             };
