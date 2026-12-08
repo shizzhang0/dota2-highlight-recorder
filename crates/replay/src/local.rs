@@ -10,7 +10,7 @@ use serde::Serialize;
 use source2_demo::prelude::*;
 use source2_demo::proto::EDotaUserMessages;
 
-use crate::{Player, players_of};
+use crate::{League, Player, league_of, players_of};
 
 /// 目录里的一个录像文件
 #[derive(Debug, Serialize)]
@@ -35,6 +35,8 @@ pub struct Summary {
     pub end_time: u32,
     /// 获胜方：2 = 天辉，3 = 夜魇
     pub winner: i32,
+    /// 联赛（职业比赛）；路人局为 None
+    pub league: Option<League>,
 }
 
 /// 列出目录里的 `<比赛ID>.dem`，最新修改的在前。目录不存在时返回空列表
@@ -74,6 +76,7 @@ pub fn peek(path: impl AsRef<Path>) -> Result<Summary> {
         playback_time: info.playback_time(),
         end_time: dota.end_time(),
         winner: dota.game_winner(),
+        league: league_of(dota),
     })
 }
 
@@ -99,13 +102,22 @@ pub const LOBBY_RANKED: u32 = 7;
 /// 比赛类型：普通匹配（2026-12-07 用本地 18 场核对：用户说是天梯的那场是 7，其余匹配的都是 0）
 pub const LOBBY_UNRANKED: u32 = 0;
 
-/// 跳到录像最后读到的：终场计分板和比赛类型
+/// 跳到录像最后读到的：终场计分板、比赛类型、两边比分和比赛时长
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FinalState {
     /// 按玩家序号 0-9 排
     pub scores: Vec<Score>,
     /// 比赛类型，见 [`LOBBY_RANKED`]；读不到为 None
     pub lobby_type: Option<u32>,
+    /// 两边的人头比分（天辉, 夜魇），队伍实体的 `m_iHeroKills`，和游戏里顶上的比分一样。
+    /// 不能用玩家击杀加起来：被防御塔、小兵杀的也算比分（2026-12-08 和 OpenDota 核对 5 场，加起来的少了 1～3 个）
+    pub team_kills: Option<[u32; 2]>,
+    /// 两边的队名（天辉, 夜魇），队伍实体的 `m_szTeamname`：职业比赛是战队全名（文件信息里只有简称）
+    pub team_names: Option<[String; 2]>,
+    /// 比赛时长（秒）：开始到结束的游戏时间，和结算界面、OpenDota 的一样（2026-12-08 核对 3 场）。
+    /// 录像长度还包括选人和赛后，职业比赛还有长时间的准备，差得多（GL 对 ICxI 录像 53 分钟，比赛 25 分半）。
+    /// 比赛没正常结束等读不到时为 None
+    pub duration: Option<f32>,
 }
 
 /// 终场计分板，按玩家序号 0-9 排，见 [`final_state`]
@@ -138,11 +150,22 @@ pub fn final_state(path: impl AsRef<Path>) -> Result<FinalState> {
     let scores = (0..players)
         .map(|i| Score { kills: get(i, "m_iKills"), deaths: get(i, "m_iDeaths"), assists: get(i, "m_iAssists") })
         .collect();
-    let lobby_type = entities
-        .get_by_class_name("CDOTAGamerulesProxy")
-        .ok()
-        .and_then(|rules| try_property!(rules, u32, "m_pGameRules.m_lobbyType"));
-    Ok(FinalState { scores, lobby_type })
+    let rules = entities.get_by_class_name("CDOTAGamerulesProxy").ok();
+    let lobby_type = rules.and_then(|r| try_property!(r, u32, "m_pGameRules.m_lobbyType"));
+    let duration = rules.and_then(|r| {
+        let start = try_property!(r, f32, "m_pGameRules.m_flGameStartTime")?;
+        let end = try_property!(r, f32, "m_pGameRules.m_flGameEndTime")?;
+        // 取整到秒（舍去），和 OpenDota、结算界面一样：1530.77 秒是 25:30
+        (start > 0.0 && end > start).then_some((end - start).floor())
+    });
+    // 队伍实体：0 未分配、1 观众、2 天辉、3 夜魇，后面还有中立等
+    let team = |num: u32| entities.iter().find(|e| e.class().name() == "CDOTATeam" && try_property!(e, u32, "m_iTeamNum") == Some(num));
+    let (radiant, dire) = (team(2), team(3));
+    let kills = |e: &Entity| try_property!(e, i32, "m_iHeroKills").map(|k| k.max(0) as u32);
+    let team_kills = radiant.zip(dire).and_then(|(r, d)| Some([kills(r)?, kills(d)?]));
+    let name = |e: &Entity| try_property!(e, String, "m_szTeamname").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let team_names = radiant.zip(dire).and_then(|(r, d)| Some([name(r)?, name(d)?]));
+    Ok(FinalState { scores, lobby_type, team_kills, team_names, duration })
 }
 
 /// 赛后评选：MVP 和两个荣誉提名，按玩家序号 0-9，第一个是 MVP（游戏结算界面上的那个）。

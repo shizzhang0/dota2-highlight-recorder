@@ -14,7 +14,7 @@ use std::io::BufReader;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use source2_demo::prelude::*;
 use source2_demo::proto::{CDotaUserMsgChatEvent, DotaChatMessage, DotaCombatlogTypes};
 
@@ -42,6 +42,8 @@ pub struct Replay {
     pub game_mode: i32,
     /// 比赛类型（游戏规则里的 `m_lobbyType`）：7 = 天梯，0 = 普通匹配……读不到为 None，见 [`LOBBY_RANKED`]
     pub lobby_type: Option<u32>,
+    /// 联赛（职业比赛）；不是联赛的比赛为 None
+    pub league: Option<League>,
     /// 录像总 tick 数
     pub playback_ticks: i32,
     /// 开局号角那一刻的引擎时间（秒），游戏时钟 = 引擎时间 - 此值
@@ -173,6 +175,21 @@ pub struct KillEvent {
     pub game_time: f32,
     pub player: usize,
     pub count: u32,
+}
+
+/// 联赛里的比赛（职业比赛）：录像文件信息里的联赛 ID 和两队简称。2026-12-08 起用来标「职业比赛」：
+/// 用户本地的 9126907278 是联赛 20635 的 XG 对 CyberHero，其余路人局联赛 ID 都是 0
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct League {
+    pub id: u32,
+    /// 天辉、夜魇两队的简称（如 "XG"）；录像里没填为空字符串
+    pub teams: [String; 2],
+}
+
+/// 文件信息里的联赛；联赛 ID 为 0（路人局）为 None
+fn league_of(dota: &source2_demo::proto::c_game_info::CDotaGameInfo) -> Option<League> {
+    let tag = |t: &str| t.trim().to_string();
+    (dota.leagueid() != 0).then(|| League { id: dota.leagueid(), teams: [tag(dota.radiant_team_tag()), tag(dota.dire_team_tag())] })
 }
 
 fn players_of(dota: &source2_demo::proto::c_game_info::CDotaGameInfo) -> Vec<Player> {
@@ -346,6 +363,7 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
         game_build,
         game_mode: dota.game_mode(),
         lobby_type: c.lobby_type,
+        league: league_of(&dota),
         playback_ticks,
         game_start_time,
         players,
