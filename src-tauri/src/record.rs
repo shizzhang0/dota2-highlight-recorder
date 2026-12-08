@@ -207,6 +207,7 @@ fn options(s: &Settings, outputs: Vec<pipeline::Output>) -> Options {
         // 2026-11-17 用户要去掉这项设置（旧设置文件里的 quit_when_done 读的时候忽略）
         quit: true,
         camera: if s.camera == "player_view" { Camera::PlayerView } else { Camera::HeroChase },
+        music: s.music(),
         block_input: true,
         // 录完不切前台：Dota 退出后应用窗口自己回到前台，再切会让页面收不到「录完了」（见 `Options::return_focus`）
         return_focus: false,

@@ -155,6 +155,8 @@ pub struct Options {
     pub quit: bool,
     /// 镜头：英雄追踪或玩家视角
     pub camera: Camera,
+    /// 成品垫的背景音乐（2026-12-07 起，设置里选了音乐文件夹时才有）；每个成品从不同的一首开始试
+    pub music: Option<media::audio::Music>,
     /// 录制期间拦下用户发给 Dota 的点击和按键（`game::input_guard`）
     pub block_input: bool,
     /// 结束后把开始时的前台窗口切回前台（模拟按一下 Alt 再切）。命令行要（切回终端）；桌面应用不要：
@@ -476,6 +478,7 @@ pub fn prepare_plain(host: &dyn Host, gsi_port: u16, diag: &Path) -> Result<(Net
         gsi_port,
         quit: false,
         camera: Camera::HeroChase,
+        music: None,
         block_input: false,
         return_focus: false,
     };
@@ -820,7 +823,13 @@ fn make_outputs(host: &dyn Host, ff: &Ffmpeg, codec: Codec, o: &Options, parts: 
                 host.event(Event::CompileProgress { n, secs: secs as f32, total: total as f32 });
                 !cancel::requested()
             };
-            ff.compile(codec, &files, layer.as_ref().map(|(p, h)| (p.as_path(), *h)), &tmp, &mut progress)?;
+            let music = o.music.as_ref().map(|m| m.for_output(k));
+            let used = ff.compile(codec, &files, layer.as_ref().map(|(p, h)| (p.as_path(), *h)), music.as_ref(), &tmp, &mut progress)?;
+            match (used, &music) {
+                (Some(t), _) => line(&format!("背景音乐：{}", t.display())),
+                (None, Some(_)) => line("背景音乐：试的几首都读不出声音，这个成品不加音乐"),
+                (None, None) => {}
+            }
         }
         Ok(())
     })();

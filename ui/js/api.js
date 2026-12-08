@@ -49,3 +49,7 @@ export const gameOpen = () => invoke("game_open");
 export const quitGame = () => invoke("quit_game");
 export const getSettings = () => invoke("get_settings");
 export const saveSettings = (settings) => invoke("save_settings", { settings });
+// 文件夹里能当背景音乐的文件有几个（设置页「找到 N 首」）
+export const musicCount = (dir) => invoke("music_count", { dir });
+// 选文件夹的系统对话框，从 start 打开；取消时为 null
+export const pickFolder = (start) => invoke("pick_folder", { start });

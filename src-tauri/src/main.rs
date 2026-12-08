@@ -61,6 +61,8 @@ fn main() {
             history::video_thumb,
             settings::get_settings,
             settings::save_settings,
+            settings::music_count,
+            settings::pick_folder,
             updater::app_installed,
             updater::app_version,
             updater::open_release_page,

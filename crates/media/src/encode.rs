@@ -6,12 +6,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
 
+use crate::audio;
 use crate::ffmpeg::Ffmpeg;
 
 /// H.264 编码器
@@ -155,16 +156,20 @@ impl Ffmpeg {
     /// 他们的集锦片段之间约 0.3 秒交叉溶解、首尾约 0.5 秒黑场（逐帧看过一条他们的击杀集锦）
     /// `inputs`：每段的文件，和只取它的哪一截（文件里从第几秒到第几秒，None = 整段）。
     /// `intro`：片头图层（`Ffmpeg::intro_layer` 画的透明 PNG）和视频高度；成品太短（`intro::MIN_VIDEO`）时不加。
+    /// `music`：背景音乐（`audio::Music`），按顺序试，用第一首量得出响度的；返回用了哪一首。
+    /// 声音整体调到 `audio::TARGET_LUFS`（2026-12-07 起，有没有背景音乐都调），先单独过一遍声音量出响度，几秒钟；
+    /// 有音乐时游戏声音和音乐按 `MusicLevel::targets` 分。
     /// `on_progress(已编码秒数, 成品总秒数)` 大约每半秒调一次（ffmpeg 的 `-progress`），返回 false 就结束 ffmpeg、返回错误
     /// （2026-12-07 起：录制页「生成视频」这一步显示真实进度，也能在这一步停止）
     pub fn compile(
         &self,
         codec: Codec,
-        inputs: &[(std::path::PathBuf, Option<(f32, f32)>)],
+        inputs: &[(PathBuf, Option<(f32, f32)>)],
         intro: Option<(&Path, u32)>,
+        music: Option<&audio::Music>,
         out: &Path,
         on_progress: &mut dyn FnMut(f64, f64) -> bool,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         let mut cuts = Vec::new();
         for (p, range) in inputs {
             // 画面和声音轨长短差几十毫秒，截得比总时长短一点，按同一个长度截，过渡的起点才算得准、声画不错位
@@ -174,7 +179,31 @@ impl Ffmpeg {
         }
         let total = total_length(&cuts);
         let intro = intro.filter(|_| total >= crate::intro::MIN_VIDEO);
-        let graph = compile_graph(&cuts, intro.map(|(_, h)| h));
+
+        // 游戏声音拼好后有多响；量不出来（没有声音）就不调
+        let (sound, game) = game_sound(&cuts);
+        let measured = self.loudness(|c| {
+            for (p, _) in inputs {
+                c.arg("-i").arg(p);
+            }
+            c.args(["-filter_complex", &format!("{sound}[{game}]{}[m]", audio::MEASURE), "-map", "[m]"]);
+        });
+        // 背景音乐：从成品开头那么长的一截量响度；坏文件、没有声音的跳过，最多试 3 首
+        let track = music.and_then(|m| {
+            m.tracks.iter().take(3).find_map(|t| {
+                let i = self.loudness(|c| {
+                    c.args(["-t", &format!("{total:.3}"), "-i"]).arg(t).args(["-vn", "-af", audio::MEASURE]);
+                })?;
+                Some((t.clone(), audio::gain_to(m.level.targets().1, i)))
+            })
+        });
+        let game_target = match (&track, music) {
+            (Some(_), Some(m)) => m.level.targets().0,
+            _ => audio::TARGET_LUFS,
+        };
+        let game_gain = measured.map_or(0.0, |i| audio::gain_to(game_target, i));
+
+        let graph = compile_graph(&cuts, intro.map(|(_, h)| h), game_gain, track.as_ref().map(|(_, g)| *g));
         let mut cmd = self.command();
         cmd.creation_flags(crate::ffmpeg::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         // 进度一行一个「键=值」写到标准输出；-nostats 免得错误输出里混进进度
@@ -185,6 +214,10 @@ impl Ffmpeg {
         if let Some((layer, _)) = intro {
             // 一张图循环成几秒的画面，60 帧让淡入淡出、滑动够顺
             cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{:.2}", crate::intro::layer_secs()), "-i"]).arg(layer);
+        }
+        if let Some((t, _)) = &track {
+            // 音乐是最后一个输入，不够长就从头再放（滤镜图里截到成品那么长）
+            cmd.args(["-stream_loop", "-1", "-i"]).arg(t);
         }
         cmd.args(["-filter_complex", &graph, "-map", "[v]", "-map", "[a]", "-c:v", codec.name()])
             .args(codec.quality_args())
@@ -221,7 +254,20 @@ impl Ffmpeg {
         if !status.success() {
             bail!("ffmpeg 生成视频出错：{}", msg.trim());
         }
-        Ok(())
+        Ok(track.map(|(t, _)| t))
+    }
+
+    /// 整体响度（LUFS）：`set_up` 加上输入和量响度的滤镜（`audio::MEASURE`），只算不写文件。
+    /// 量不出来（没有声音、文件坏了）时 None
+    fn loudness(&self, set_up: impl FnOnce(&mut Command)) -> Option<f64> {
+        let mut cmd = self.command();
+        cmd.creation_flags(crate::ffmpeg::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        // loudnorm 的测量结果按 info 级别打印
+        cmd.args(["-loglevel", "info", "-nostats"]);
+        set_up(&mut cmd);
+        cmd.args(["-f", "null", "-"]).stdin(Stdio::null()).stdout(Stdio::null());
+        let out = cmd.output().ok()?;
+        out.status.success().then(|| audio::parse_loudness(&String::from_utf8_lossy(&out.stderr))).flatten()
     }
 }
 
@@ -247,25 +293,41 @@ fn total_length(cuts: &[(f64, f64)]) -> f64 {
     cuts.iter().map(|c| c.1).sum::<f64>() - crossfade(cuts) * cuts.len().saturating_sub(1) as f64
 }
 
+/// 各段的游戏声音截好、交叉淡入淡出拼起来（还没调响度、没有首尾淡入淡出），返回滤镜图和拼好的标签。
+/// 生成成品和先量响度都用它，两边量的和放的是同一段声音
+fn game_sound(cuts: &[(f64, f64)]) -> (String, String) {
+    let x = crossfade(cuts);
+    let mut g = String::new();
+    for (i, (from, l)) in cuts.iter().enumerate() {
+        let to = from + l;
+        g += &format!("[{i}:a]atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];");
+    }
+    let mut a = "a0".to_string();
+    for i in 1..cuts.len() {
+        g += &format!("[{a}][a{i}]acrossfade=d={x:.3}[xa{i}];");
+        a = format!("xa{i}");
+    }
+    (g, a)
+}
+
 /// `compile` 的滤镜图。`cuts`：每段从文件第几秒起、取多少秒。
 /// 第 i 次溶解从前面已拼好的长度减去一次溶解的地方开始。
-/// `intro`：有片头时是视频高度，片头图层是最后一个输入，叠在淡入淡出之前（开头的黑场也盖住卡片）
-fn compile_graph(cuts: &[(f64, f64)], intro: Option<u32>) -> String {
+/// `intro`：有片头时是视频高度，片头图层是各段之后的输入，叠在淡入淡出之前（开头的黑场也盖住卡片）。
+/// `game_gain`：游戏声音放大多少 dB；`music_gain`：有背景音乐时它放大多少 dB，音乐是最后一个输入
+fn compile_graph(cuts: &[(f64, f64)], intro: Option<u32>, game_gain: f64, music_gain: Option<f64>) -> String {
     let lens: Vec<f64> = cuts.iter().map(|c| c.1).collect();
     let x = crossfade(cuts);
     let mut g = String::new();
     for (i, (from, l)) in cuts.iter().enumerate() {
         let to = from + l;
         g += &format!("[{i}:v]trim=start={from:.3}:end={to:.3},setpts=PTS-STARTPTS,settb=AVTB,format=yuv420p[v{i}];");
-        g += &format!("[{i}:a]atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];");
     }
-    let (mut v, mut a) = ("v0".to_string(), "a0".to_string());
+    let mut v = "v0".to_string();
     let mut total = lens[0];
     for (i, l) in lens.iter().enumerate().skip(1) {
         let offset = total - x;
         g += &format!("[{v}][v{i}]xfade=transition=fade:duration={x:.3}:offset={offset:.3}[xv{i}];");
-        g += &format!("[{a}][a{i}]acrossfade=d={x:.3}[xa{i}];");
-        (v, a) = (format!("xv{i}"), format!("xa{i}"));
+        v = format!("xv{i}");
         total += l - x;
     }
     if let Some(h) = intro {
@@ -275,7 +337,10 @@ fn compile_graph(cuts: &[(f64, f64)], intro: Option<u32>) -> String {
     let f = FADE.min(total / 4.0);
     let out_at = total - f;
     g += &format!("[{v}]fade=t=in:st=0:d={f:.3},fade=t=out:st={out_at:.3}:d={f:.3}[v];");
-    g += &format!("[{a}]afade=t=in:st=0:d={f:.3},afade=t=out:st={out_at:.3}:d={f:.3}[a]");
+    let (sound, a) = game_sound(cuts);
+    g += &sound;
+    let music_input = cuts.len() + usize::from(intro.is_some());
+    g += &audio::tail_graph(&a, game_gain, music_gain.map(|m| (music_input, m)), total, f);
     g
 }
 
@@ -339,12 +404,13 @@ mod tests {
     #[test]
     fn graph_offsets() {
         // 9.95 + 7.95 + 5.95 秒：溶解在 9.65、17.3 处开始，总长 23.25，淡出从 22.75 开始
-        let g = compile_graph(&[(0.0, 9.95), (0.0, 7.95), (2.0, 5.95)], None);
+        let g = compile_graph(&[(0.0, 9.95), (0.0, 7.95), (2.0, 5.95)], None, 0.0, None);
         assert!(g.contains("[2:v]trim=start=2.000:end=7.950,"), "{g}");
         assert!(g.contains("[v0][v1]xfade=transition=fade:duration=0.300:offset=9.650[xv1]"), "{g}");
         assert!(g.contains("[xv1][v2]xfade=transition=fade:duration=0.300:offset=17.300[xv2]"), "{g}");
         assert!(g.contains("[xa1][a2]acrossfade=d=0.300[xa2]"), "{g}");
-        assert!(g.ends_with("[xa2]afade=t=in:st=0:d=0.500,afade=t=out:st=22.750:d=0.500[a]"), "{g}");
+        assert!(g.contains("[xa2]volume=0.00dB,"), "{g}");
+        assert!(g.ends_with("afade=t=in:st=0:d=0.500,afade=t=out:st=22.750:d=0.500[a]"), "{g}");
     }
 
     #[test]
@@ -359,7 +425,7 @@ mod tests {
     #[test]
     fn graph_one_part() {
         // 只有一段：没有溶解，只有首尾淡入淡出
-        let g = compile_graph(&[(0.0, 12.0)], None);
+        let g = compile_graph(&[(0.0, 12.0)], None, 0.0, None);
         assert!(!g.contains("xfade"), "{g}");
         assert!(g.contains("[v0]fade=t=in:st=0:d=0.500,fade=t=out:st=11.500:d=0.500[v]"), "{g}");
     }
@@ -367,10 +433,22 @@ mod tests {
     #[test]
     fn graph_intro() {
         // 两段：片头图层是第 3 个输入（序号 2），叠在溶解之后、淡入淡出之前；1440 高时滑 120 像素
-        let g = compile_graph(&[(0.0, 9.95), (0.0, 7.95)], Some(1440));
+        let g = compile_graph(&[(0.0, 9.95), (0.0, 7.95)], Some(1440), 0.0, None);
         assert!(g.contains("[2:v]format=rgba,fade=t=in:st=0.3:d=0.4:alpha=1,fade=t=out:st=3.2:d=0.5:alpha=1[ovl];"), "{g}");
         assert!(g.contains("[xv1][ovl]overlay=x='-120*pow("), "{g}");
         assert!(g.contains("[iv]fade=t=in:st=0:d=0.500,"), "{g}");
         assert!((total_length(&[(0.0, 9.95), (0.0, 7.95)]) - 17.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn graph_music_after_intro() {
+        // 两段 + 片头：音乐是第 4 个输入（序号 3），截到成品总长 17.6 秒；游戏声音放大 17.5 dB
+        let g = compile_graph(&[(0.0, 9.95), (0.0, 7.95)], Some(1440), 17.5, Some(-2.0));
+        assert!(g.contains("[xa1]volume=17.50dB,"), "{g}");
+        assert!(g.contains("[3:a]atrim=end=17.600,"), "{g}");
+        assert!(g.contains("volume=-2.00dB,"), "{g}");
+        // 没有片头时是第 3 个输入
+        let g = compile_graph(&[(0.0, 9.95), (0.0, 7.95)], None, 17.5, Some(-2.0));
+        assert!(g.contains("[2:a]atrim=end=17.600,"), "{g}");
     }
 }

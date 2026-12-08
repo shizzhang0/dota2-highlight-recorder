@@ -23,7 +23,7 @@ fn main() -> Result<()> {
     let dir = std::env::temp_dir().join("d2hr-intro-example");
     let layer = ff.intro_layer(&card, w, h, &dir)?;
     let len = media::mp4_duration(video)?.min(15.0) as f32;
-    ff.compile(ff.pick_codec(), &[(video.to_path_buf(), Some((0.0, len)))], Some((&layer, h)), Path::new(out), &mut |s, t| {
+    ff.compile(ff.pick_codec(), &[(video.to_path_buf(), Some((0.0, len)))], Some((&layer, h)), None, Path::new(out), &mut |s, t| {
         eprint!("\r已编码 {s:.1} / {t:.1} 秒");
         true
     })?;

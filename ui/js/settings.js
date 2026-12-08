@@ -2,7 +2,7 @@
 // 保留「保存」按钮（用户定的），改了没保存就切走时先问（`leaveSettings`）
 import { LANGS, t } from "./i18n.js";
 import { el } from "./format.js";
-import { openLogs, reveal } from "./api.js";
+import { musicCount, openLogs, pickFolder, reveal } from "./api.js";
 import { replaceSettings, settings } from "./state.js";
 import { appVersion, checkUpdate, installUpdate, isInstalled, lastUpdate, onUpdate, openReleasePage } from "./update.js";
 import { recordingMatch } from "./record.js";
@@ -112,12 +112,63 @@ export function showSettings(view, { onSaved }) {
     el("div", {}, el("div", { class: "setting-name" }, label), desc ? el("div", { class: "setting-desc" }, desc) : ""),
     el("div", { class: "setting-control" }, control));
   const group = (title, ...rows) => el("section", { class: "settings-group" }, el("h3", {}, title), rows);
-  // 录制画面：1080p（较快）或跟游戏窗口一致，两段切换（和比赛页的镜头一样）。
+  // 几个选项里选一个的分段按钮（和比赛页的镜头一样）。`key`：词条前缀，按钮文字是 `${key}.${值}`
+  const segmented = (key, values, initial) => {
+    const s = { value: values.includes(initial) ? initial : values[0] };
+    const buttons = values.map((v) => el("button", { type: "button", role: "radio", onclick: () => s.set(v) }, t(`${key}.${v}`)));
+    s.set = (v) => {
+      s.value = v;
+      buttons.forEach((b, i) => {
+        b.classList.toggle("on", values[i] === v);
+        b.setAttribute("aria-checked", String(values[i] === v));
+      });
+      s.onset?.(v);
+      sync();
+    };
+    s.node = el("div", { class: "segmented", role: "radiogroup", "aria-label": t(key) }, buttons);
+    return s;
+  };
+  // 录制画面：1080p（较快）或跟游戏窗口一致。
   // 原来"跟游戏窗口一致"时下面还有一项「录完退出游戏」，2026-11-17 用户要去掉：全部录完一定退出
-  const captures = ["1080p", "native"];
-  let captureValue = settings.capture === "native" ? "native" : "1080p";
-  const captureButtons = captures.map((v) => el("button", { type: "button", role: "radio", onclick: () => setCapture(v) }, t(`settings.capture.${v}`)));
+  const capture = segmented("settings.capture", ["1080p", "native"], settings.capture);
+  // 文件夹后面的「选择」「打开」两个按钮（2026-12-08 用户要短一点、全页统一）：选择 = 系统的选文件夹对话框，
+  // 从框里的文件夹打开，选好填进框里再调 `picked()`；打开 = 在资源管理器里打开框里的文件夹（空着时打开 `fallback`）
+  const folderButtons = (input, fallback = "", picked = () => {}) => [
+    el("button", { type: "button", onclick: async () => {
+      const dir = await pickFolder(input.value.trim() || fallback).catch(() => null);
+      if (!dir) return;
+      input.value = dir;
+      picked();
+      sync();
+    } }, t("settings.folder.pick")),
+    el("button", { type: "button", onclick: () => { const dir = input.value.trim() || fallback; if (dir) reveal(dir); } }, t("settings.folder.open")),
+  ];
   const out = el("input", { type: "text", value: settings.out_dir, "aria-label": t("settings.outDir") });
+  // 背景音乐（2026-12-07 定）：无 / 我的音乐（用户自己的文件夹，每个视频随机挑一首），音量三档
+  const music = segmented("settings.music", ["off", "folder"], settings.music);
+  const musicVolume = segmented("settings.music.volume", ["low", "mid", "high"], settings.music_volume);
+  const musicDir = el("input", { type: "text", value: settings.music_dir, placeholder: t("settings.music.dir.empty"), "aria-label": t("settings.music.dir") });
+  // 「找到 N 首」：文件夹改了就重新数（输入时等停一下再数）。单独一行，不跟在说明后面被折成两半（2026-12-08）
+  const musicFound = el("div", {});
+  let countTimer = 0;
+  let countFor = null;
+  const countMusic = () => {
+    clearTimeout(countTimer);
+    countTimer = setTimeout(async () => {
+      const dir = musicDir.value.trim();
+      countFor = dir;
+      const n = dir ? await musicCount(dir).catch(() => 0) : -1;
+      if (countFor !== dir) return;
+      musicFound.className = n > 0 ? "found" : "found error";
+      musicFound.textContent = n < 0 ? "" : n > 0 ? t("settings.music.found", { n }) : t("settings.music.none");
+    }, 300);
+  };
+  musicDir.addEventListener("input", countMusic);
+  const musicRows = [
+    row(t("settings.music.dir"), [t("settings.music.dir.hint"), musicFound], [musicDir, ...folderButtons(musicDir, "", countMusic)], true),
+    row(t("settings.music.volume"), t("settings.music.volume.hint"), musicVolume.node),
+  ];
+  music.onset = (v) => musicRows.forEach((r) => { r.hidden = v !== "folder"; });
   const lang = el("select", { "aria-label": t("settings.language") },
     el("option", { value: "auto" }, t("settings.language.auto")),
     LANGS.map(([v, n]) => el("option", { value: v }, n)));
@@ -125,7 +176,10 @@ export function showSettings(view, { onSaved }) {
 
   form = () => ({
     out_dir: out.value.trim(),
-    capture: captureValue,
+    capture: capture.value,
+    music: music.value,
+    music_dir: musicDir.value.trim(),
+    music_volume: musicVolume.value,
     language: lang.value,
   });
 
@@ -139,14 +193,6 @@ export function showSettings(view, { onSaved }) {
     if (dirty) status.textContent = t("settings.unsaved.hint");
     else if (status.textContent === t("settings.unsaved.hint")) status.textContent = "";
   };
-  const setCapture = (v) => {
-    captureValue = v;
-    captureButtons.forEach((b, i) => {
-      b.classList.toggle("on", captures[i] === v);
-      b.setAttribute("aria-checked", String(captures[i] === v));
-    });
-    sync();
-  };
   saveBtn.addEventListener("click", async () => {
     saveBtn.disabled = true;
     await saveForm();
@@ -156,17 +202,18 @@ export function showSettings(view, { onSaved }) {
 
   const card = el("div", { class: "card settings" },
     group(t("settings.group.record"),
-      row(t("settings.capture"), t("settings.capture.hint"),
-        el("div", { class: "segmented", role: "radiogroup", "aria-label": t("settings.capture") }, captureButtons))),
+      row(t("settings.capture"), t("settings.capture.hint"), capture.node)),
     group(t("settings.group.output"),
-      row(t("settings.outDir"), t("settings.outDir.hint"), [out,
-        el("button", { type: "button", onclick: () => reveal(out.value.trim() || settings.out_dir) }, t("settings.outDir.open"))], true)),
+      row(t("settings.outDir"), t("settings.outDir.hint"), [out, ...folderButtons(out, settings.out_dir)], true)),
+    group(t("settings.group.music"),
+      row(t("settings.music"), t("settings.music.hint"), music.node),
+      ...musicRows),
     group(t("settings.group.ui"),
       row(t("settings.language"), "", lang)),
     group(t("settings.group.about"), aboutRow(row),
       // 日志文件夹（d2hr.log）：平时用不到，出问题时找，所以放在「关于」里（2026-11-19 用户定）
       row(t("settings.logs"), t("settings.logs.hint"),
-        el("button", { type: "button", onclick: () => openLogs().catch((e) => alert(e.message)) }, t("settings.logs.open")))),
+        el("button", { type: "button", onclick: () => openLogs().catch((e) => alert(e.message)) }, t("settings.folder.open")))),
   );
   card.addEventListener("input", sync);
   card.addEventListener("change", sync);
@@ -175,6 +222,9 @@ export function showSettings(view, { onSaved }) {
   view.replaceChildren(el("div", { class: "page-fill" },
     el("div", { class: "page-head" }, el("h1", {}, t("settings.title"))), card,
     el("div", { class: "footer-dock" }, el("div", { class: "footer-bar settings-bar" }, status, el("div", { class: "spacer" }), revertBtn, saveBtn))));
-  setCapture(captureValue);
+  capture.set(capture.value);
+  music.set(music.value);
+  musicVolume.set(musicVolume.value);
+  countMusic();
   return { saved: () => { status.textContent = t("settings.saved"); } };
 }

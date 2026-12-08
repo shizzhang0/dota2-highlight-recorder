@@ -1,6 +1,6 @@
 //! 设置：存在 `%APPDATA%\dota2-highlight-recorder\settings.json`。读不到或缺项就用默认值。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,12 @@ pub struct Settings {
     pub compile: bool,
     /// 界面语言："auto" 跟随系统，或 "zh-CN" / "en"
     pub language: String,
+    /// 背景音乐："off"（无）或 "folder"（从 `music_dir` 里随机挑）。2026-12-07 定：先只做自定义，不带自带的音乐
+    pub music: String,
+    /// 放背景音乐的文件夹（含子文件夹）
+    pub music_dir: String,
+    /// 背景音乐的音量："low" / "mid" / "high"（`media::audio::MusicLevel`）
+    pub music_volume: String,
     /// ffmpeg.exe 或所在目录；空 = 自动找（程序目录、环境变量 D2HR_FFMPEG、PATH）
     pub ffmpeg: String,
     /// 片段规则
@@ -68,6 +74,14 @@ impl Settings {
         self.measured_speed = Some(speed);
     }
 
+    /// 这次录制的背景音乐；没开、文件夹不在或里面没有音乐时为 None
+    pub fn music(&self) -> Option<media::audio::Music> {
+        if self.music != "folder" || self.music_dir.trim().is_empty() {
+            return None;
+        }
+        media::audio::Music::from_dir(Path::new(self.music_dir.trim()), media::audio::MusicLevel::from_key(&self.music_volume))
+    }
+
     /// 录制时用的游戏窗口大小；None = 跟游戏窗口一致
     pub fn capture_size(&self) -> Option<(u32, u32)> {
         (self.capture != "native").then_some((1920, 1080))
@@ -83,6 +97,9 @@ impl Default for Settings {
             camera: "hero_chase".into(),
             compile: true,
             language: "auto".into(),
+            music: "off".into(),
+            music_dir: String::new(),
+            music_volume: "mid".into(),
             ffmpeg: String::new(),
             rules: Rules::default(),
             measured_speed: None,
@@ -128,6 +145,58 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&p, text).map_err(|e| crate::uierr::detail("err.saveSettings", format!("{}: {e}", p.display())))
+}
+
+/// 设置页背景音乐的「找到 N 首」：文件夹里（含子文件夹）能当背景音乐的文件有几个
+#[tauri::command]
+pub async fn music_count(dir: String) -> usize {
+    let dir = dir.trim().to_string();
+    if dir.is_empty() {
+        return 0;
+    }
+    tauri::async_runtime::spawn_blocking(move || media::audio::files(Path::new(&dir)).len()).await.unwrap_or(0)
+}
+
+/// 设置页「选择文件夹」：Windows 的选文件夹对话框，从 `start` 打开，挂在主窗口下面；取消时为 None。
+/// 自己调系统对话框（IFileOpenDialog），不为这一个对话框加 tauri 的对话框插件
+#[tauri::command]
+pub async fn pick_folder(app: tauri::AppHandle, start: String) -> Option<String> {
+    use tauri::Manager;
+    // 窗口句柄是裸指针，不能直接带到别的线程，先转成整数
+    let owner = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map_or(0, |h| h.0 as isize);
+    tauri::async_runtime::spawn_blocking(move || folder_dialog(owner, start.trim())).await.ok().flatten()
+}
+
+fn folder_dialog(owner: isize, start: &str) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
+    use windows::core::HSTRING;
+    // 对话框要在初始化过 COM（单线程套间）的线程上开；成功初始化了才配对地反初始化
+    let inited = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let picked = (|| -> windows::core::Result<String> {
+        unsafe {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+            if !start.is_empty()
+                && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start), None)
+            {
+                let _ = dlg.SetFolder(&item);
+            }
+            // 点了取消时 Show 返回错误（ERROR_CANCELLED）
+            dlg.Show(HWND(owner as *mut _))?;
+            let name = dlg.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string();
+            CoTaskMemFree(Some(name.0 as *const _));
+            path.map_err(|_| windows::core::Error::empty())
+        }
+    })();
+    if inited {
+        unsafe { CoUninitialize() };
+    }
+    // 点了取消不记；别的错（对话框没开出来）记一笔
+    const CANCELLED: windows::core::HRESULT = windows::core::HRESULT(0x8007_04C7_u32 as i32);
+    picked.map_err(|e| if e.code() != CANCELLED { crate::log::app(&format!("选文件夹的对话框出错（COM 初始化 {inited}）：{e}")) }).ok()
 }
 
 #[cfg(test)]
