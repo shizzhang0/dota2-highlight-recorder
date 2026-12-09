@@ -175,6 +175,20 @@ export function sidesTag(r) {
   return el("span", { class: "sides" }, side(0), el("span", { class: "score" }, `${r.team_kills[0]} : ${r.team_kills[1]}`), side(1));
 }
 
+/** 我在场的比赛（比赛录像列表、卡片）：「小小 负 3 / 9 / 6 ★提名」——英雄名、胜负、战绩、评选。
+ * 2026-12-09 用户定：别人的比赛一个格式（`sidesTag`），自己的比赛一个格式，两种分组放（list.js）；样子跟 `sidesTag` 一套：
+ * 英雄名灰色、胜负小字紧跟名字、战绩用比分那种细白数字、评选放最后。原来胜负单独一列（列表）或是大图左上角的角标（卡片），战绩是粗体。
+ * 试过、没要的：自己的比赛也写两边比分（你在哪边分不清；白字灰字区分太丑；「我方 / 敌方」不好）、别人的比赛写本场 MVP */
+export function selfTag(r) {
+  const won = r.my_won;
+  const kda = r.my_score ? `${r.my_score.kills} / ${r.my_score.deaths} / ${r.my_score.assists}` : null;
+  return el("span", { class: "sides self" },
+    el("span", { class: "side" }, heroName(r.my_hero)),
+    won == null ? null : el("span", { class: `side-res ${won ? "win" : "lose"}` }, t(won ? "list.side.win" : "list.side.lose")),
+    kda ? el("span", { class: "score", title: t("home.kda") }, kda) : null,
+    awardTag(r.my_award));
+}
+
 // 我不在场的比赛在列表里的小图标：按比赛类型一个图形，颜色和比赛标签一样、底色是灰的（2026-12-08 用户定）：
 // 职业比赛奖杯、天梯奖牌、普通匹配双剑、加速模式闪电、其他模式四方格。「?」只留给读不到的录像和还没有图的新英雄。
 // 双剑最早画成两道斜线，小图标里像「✕」（关闭、失败），加了护手和剑柄。卡片没有阵容（`lineupPic`）时也拿它当大图

@@ -387,7 +387,6 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .match-card:hover { border-color: var(--line-hover); }
 .match-card .pic { position: relative; }
 .match-card .pic .hero-pic { aspect-ratio: 16 / 7; object-position: center 25%; }
-.match-card .res { position: absolute; top: 8px; left: 8px; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 3px; background: rgba(0, 0, 0, .65); }
 /* 已录 N 个视频：原来是红底白字，像警告；2026-11-18 改成绿框 */
 .match-card .rec { position: absolute; top: 8px; right: 38px; font-size: 12px; background: var(--panel); padding: 1px 8px; border-radius: 3px; border: 1px solid rgba(91, 176, 127, .55); color: var(--radiant); }
 /* 卡片下面两行：每行左边内容、右边时长或日期，按中线对齐 */
@@ -397,7 +396,7 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .match-card .id { font: 600 16px var(--num); letter-spacing: .3px; }
 .match-card .hero { display: flex; align-items: center; gap: 10px; min-width: 0; white-space: nowrap; color: var(--muted); font-size: 13px; }
 .match-card .hero .hn { min-width: 2em; overflow: hidden; text-overflow: ellipsis; }
-.match-card .hero .kda, .match-card .hero .award, .match-card .line .stats { flex: none; }
+.match-card .line .stats { flex: none; }
 .match-card .stats { color: var(--muted); font: 13px var(--num); white-space: nowrap; }
 /* 勾选框外的可点区域：右上角 44×44，点到也算勾选、不打开比赛（2026-11-20） */
 .match-card .pick-cell { position: absolute; top: 0; right: 0; width: 44px; height: 44px; display: grid; place-items: center; cursor: pointer; }
@@ -407,7 +406,9 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 
 /* 首页的列表看法：一行一场 */
 .match-rows { display: grid; gap: 4px; }
-.match-row { user-select: none; display: grid; grid-template-columns: 28px 130px 96px minmax(0, 1fr) 90px 84px 40px 64px 110px 96px; align-items: center; gap: 12px; padding: 8px 12px 8px 44px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); cursor: pointer; }
+/* 列：小图标、比赛 ID、比赛标签、自己的「英雄 胜负 战绩 评选」或别人的两边比分、时长、日期、已录。
+   自己的比赛原来战绩、MVP、胜负各一列，2026-12-09 合成一格（format.js selfTag），总宽度没变 */
+.match-row { user-select: none; display: grid; grid-template-columns: 28px 130px 96px minmax(0, 1fr) 64px 110px 96px; align-items: center; gap: 12px; padding: 8px 12px 8px 44px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); cursor: pointer; }
 .match-row:hover { border-color: var(--line-hover); }
 .match-row.picked { border-color: var(--accent); }
 /* 列表里勾选框外的可点区域：行最左边 44px 整条、整行高，看不出来，框还在原来的位置（2026-11-20：框只有 16px，点偏一点就打开了比赛；
@@ -417,9 +418,6 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .match-row .pick { position: static; opacity: 1; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .match-row .id { font: 600 15px var(--num); }
 .match-row .hero { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.match-row .hero.wide { grid-column: span 4; }
-.match-row .res { font-size: 13px; font-weight: 600; }
-.match-row .kda { color: var(--text); }
 /* 我不在场的比赛：两边、人头比、胜负（2026-12-08）。队名灰色，后面跟绿「胜」或红「负」（颜色在 .win / .lose），
    比分白色不加粗（用户定，见 format.js sidesTag）：数字字体 Bahnschrift 的常规体（400）看着就偏粗、和战绩差不多，用细体 300
    （没有 350 这一档，350 和 400 一样）。队名放不下时各自省略，比分和胜负不缩，总能看到。
@@ -429,6 +427,12 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .sides .side { min-width: 0; min-width: calc-size(max-content, min(size, 1.5em)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .sides .side-res { flex: none; margin-left: 5px; font-size: 12px; font-weight: 600; }
 .sides .score { flex: none; margin: 0 10px; font: 300 14px var(--num); color: var(--text); }
+/* 自己的比赛「小小 负 3 / 9 / 6 ★提名」（selfTag）：评选跟在战绩后面；没有战绩时离胜负也空一点 */
+.sides .award { flex: none; }
+.sides .side-res + .award { margin-left: 10px; }
+/* 比赛录像分组标题（2026-12-09）：「我的比赛」「其他比赛」，灰色小字，在卡片网格里也占满一行；不带场数（用户定） */
+.match-group { grid-column: 1 / -1; margin-top: 12px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.match-group:first-child { margin-top: 0; }
 /* 我不在场的比赛（2026-12-08 用户定）：列表小图标按比赛类型（format.js kindIcon），灰底、颜色和比赛标签（.mode.*）一样，其他模式灰色 */
 .hero-fallback.kind.pro { color: #ec8fbb; }
 .hero-fallback.kind.ranked { color: #e5b267; }
@@ -443,7 +447,6 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .lineup img { display: block; object-fit: cover; object-position: center 30%; }
 .lineup .hero-fallback { display: grid; font: 600 24px var(--num); }
 .lineup .lose > * { filter: grayscale(.75) brightness(.42); }
-.match-card .hero .kda { font-family: var(--num); color: var(--text); }
 .match-row .rec { font-size: 12px; padding: 1px 8px; border-radius: 3px; border: 1px solid rgba(91, 176, 127, .55); color: var(--radiant); white-space: nowrap; }
 /* 比赛标签：天梯金色，普通匹配（全英雄选择）蓝色，加速模式紫色，其他灰色（2026-12-07 用户定） */
 .mode { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; font: 400 12px/18px "Segoe UI", sans-serif; letter-spacing: 0; padding: 0 7px; border-radius: 3px; border: 1px solid var(--line-hover); color: var(--muted); white-space: nowrap; }
@@ -456,7 +459,6 @@ button.link:hover:not(:disabled) { background: none; text-decoration: underline;
 .award { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .award.mvp { color: #f0c35a; }
 .award.honorable { color: #b9c3cf; }
-.match-card .hero .award { display: inline-flex; align-items: center; }
 
 /* 子页面左上角的返回：从哪进来回哪 */
 button.back { border: 0; background: none; color: var(--muted); padding: 0; margin-bottom: 10px; }
