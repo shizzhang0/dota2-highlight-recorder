@@ -3,7 +3,7 @@
 // 不查 OpenDota 的玩家比赛列表：它会落后几个月（2026-10-27 实测），按比赛查才可靠
 import * as api from "./api.js";
 import { t } from "./i18n.js";
-import { awardTag, clock, date, el, heroIcon, heroName, heroPic, kindIcon, lineupPic, modeTag, sidesTag } from "./format.js";
+import { clock, date, el, heroIcon, heroPic, kindIcon, lineupPic, modeTag, selfTag, sidesTag } from "./format.js";
 import * as downloads from "./downloads.js";
 
 // 卡片还是列表：记在本机浏览器存储里（只是个人习惯，丢了就回到卡片）
@@ -224,69 +224,70 @@ export async function showHome(view, dialog, { openMatch }) {
       allBtn.textContent = t(rows.every((r) => picked.has(r.match_id)) ? "match.selectNone" : "match.selectAll");
       grid.classList.toggle("picking", picked.size > 0);
     };
-    for (const r of rows) {
-      const mine = !r.error && r.my_hero;
-      // 勾选框悬停才出现，点它不打开比赛；勾了任意一个之后全都显示，方便连着勾
-      const box = el("input", { type: "checkbox", class: "pick", title: t("home.pick") });
-      box.checked = picked.has(r.match_id);
-      // 勾选框外面包一圈能点的区域（列表里是行最左边整条，卡片里是右上角一块），点到那里也算勾选、不打开比赛：
-      // 框本身只有 16px，2026-11-20 用户说点前面的勾选框很容易点进比赛
-      const pickCell = el("label", { class: "pick-cell", title: t("home.pick") }, box);
-      pickCell.addEventListener("click", (e) => e.stopPropagation());
-      const result = mine ? el("span", { class: `res ${r.my_won ? "win" : "lose"}` }, t(r.my_won ? "list.win" : "list.lose")) : null;
-      // 不在这场：两边、人头比、谁赢了（2026-12-08，职业比赛写队名）；读不到计分板才写「未参与本场」。
-      // 图片：卡片放两队阵容，列表小图标按比赛类型（format.js lineupPic、kindIcon）；「?」只留给读不到的录像
-      const sides = mine || r.error ? null : sidesTag(r);
-      const heroLine = mine ? heroName(r.my_hero) : r.error ? el("span", { class: "error", title: r.error }, t("list.unreadable")) : sides ?? t("home.notMe");
-      // 我的击杀 / 死亡 / 助攻（终场计分板）；不在这场就空着
-      const kda = mine && r.my_score ? `${r.my_score.kills} / ${r.my_score.deaths} / ${r.my_score.assists}` : "";
-      // 列表：一行一场，小图标
-      const card = viewMode === "list"
-        ? el("div", { class: `match-row${box.checked ? " picked" : ""}`, onclick: () => openMatch(r.match_id) },
-          mine ? heroIcon(r.my_hero) : r.error ? el("span", { class: "hero-icon hero-fallback" }, "?") : kindIcon(r.game_mode, r.lobby_type, r.league),
-          el("span", { class: "id" }, String(r.match_id)),
-          el("span", {}, modeTag(r.game_mode, r.lobby_type, r.league)),
-          // 不在这场时战绩、MVP、胜负三列是空的，两边那一格占过去，长队名少省略（2026-12-08）
-          el("span", { class: mine ? "hero" : "hero wide" }, heroLine),
-          mine ? [
-            el("span", { class: "num kda", title: kda && t("home.kda") }, kda),
-            el("span", {}, awardTag(r.my_award)),
-            el("span", {}, result),
-          ] : null,
-          el("span", { class: "num muted" }, r.duration == null ? "—" : clock(r.duration)),
-          el("span", { class: "num muted" }, r.start_time ? date(r.start_time) : ""),
-          el("span", {}, recorded.has(r.match_id) ? el("span", { class: "rec" }, t("home.recorded", { n: recorded.get(r.match_id) })) : ""))
-        : el("div", { class: `match-card${box.checked ? " picked" : ""}`, onclick: () => openMatch(r.match_id) },
-        el("div", { class: "pic" },
-          mine ? heroPic(r.my_hero) : r.error ? el("div", { class: "hero-pic hero-fallback" }, t("list.unreadable")) : r.lineup ? lineupPic(r) : kindIcon(r.game_mode, r.lobby_type, r.league, true),
-          mine ? el("span", { class: `res ${r.my_won ? "win" : "lose"}` }, t(r.my_won ? "list.win" : "list.lose")) : null,
-          recorded.has(r.match_id) ? el("span", { class: "rec" }, t("home.recorded", { n: recorded.get(r.match_id) })) : null,
-        ),
-        // 下面两行，每行左右对齐、按中线对齐（2026-11-20 用户定）：第一行比赛 ID、游戏模式、时长；第二行英雄、KDA、MVP，右边日期。
-        // 原来左边 ID 和英雄、右边时长和日期各成一列，模式标签贴在 ID 后面比数字高、往上翘；试过挪到图片左上，用户说还是放下面好
-        el("div", { class: "info" },
-          el("div", { class: "line" },
+    // 分两组（2026-12-09 用户提的）：先「我的比赛」，再「其他比赛」，各组里还是新的在前；读不到的录像放在其他比赛最后。
+    // 两种比赛各一个格式（自己的「小小 负 3 / 9 / 6」，别人的「天辉 胜 49 : 22 夜魇 负」），分开放就不怪了。组标题不带场数（用户定）
+    const isMine = (r) => !r.error && r.my_hero;
+    const groups = [
+      [t("home.group.mine"), rows.filter(isMine)],
+      [t("home.group.others"), [...rows.filter((r) => !isMine(r) && !r.error), ...rows.filter((r) => r.error)]],
+    ];
+    for (const [title, group] of groups) {
+      if (group.length) grid.append(el("div", { class: "match-group" }, title));
+      for (const r of group) {
+        const mine = isMine(r);
+        // 勾选框悬停才出现，点它不打开比赛；勾了任意一个之后全都显示，方便连着勾
+        const box = el("input", { type: "checkbox", class: "pick", title: t("home.pick") });
+        box.checked = picked.has(r.match_id);
+        // 勾选框外面包一圈能点的区域（列表里是行最左边整条，卡片里是右上角一块），点到那里也算勾选、不打开比赛：
+        // 框本身只有 16px，2026-11-20 用户说点前面的勾选框很容易点进比赛
+        const pickCell = el("label", { class: "pick-cell", title: t("home.pick") }, box);
+        pickCell.addEventListener("click", (e) => e.stopPropagation());
+        // 在这场：英雄名、胜负、战绩、评选（format.js selfTag，2026-12-09）。
+        // 不在这场：两边、人头比、谁赢了（2026-12-08，职业比赛写队名）；读不到计分板才写「未参与本场」。
+        // 图片：自己的比赛是英雄大图、小头像；别人的卡片放两队阵容，列表小图标按比赛类型（format.js lineupPic、kindIcon）；「?」只留给读不到的录像
+        const sides = mine || r.error ? null : sidesTag(r);
+        const heroLine = mine ? selfTag(r) : r.error ? el("span", { class: "error", title: r.error }, t("list.unreadable")) : sides ?? t("home.notMe");
+        // 列表：一行一场，小图标
+        const card = viewMode === "list"
+          ? el("div", { class: `match-row${box.checked ? " picked" : ""}`, onclick: () => openMatch(r.match_id) },
+            mine ? heroIcon(r.my_hero) : r.error ? el("span", { class: "hero-icon hero-fallback" }, "?") : kindIcon(r.game_mode, r.lobby_type, r.league),
             el("span", { class: "id" }, String(r.match_id)),
-            modeTag(r.game_mode, r.lobby_type, r.league),
-            el("span", { class: "stats" }, r.duration == null ? "—" : clock(r.duration))),
-          el("div", { class: "line" },
-            // 英雄名单独一层，放不下就省略号；战绩、MVP 不缩，右边日期不会被压住（2026-12-01：英文英雄名长，MVP 压到了日期上）
-            el("span", { class: "hero" }, el("span", { class: "hn" }, heroLine),
-              kda ? el("span", { class: "kda", title: t("home.kda") }, kda) : null,
-              mine ? awardTag(r.my_award) : null),
-            el("span", { class: "stats" }, r.start_time ? date(r.start_time) : "")),
-        ),
-        pickCell,
-      );
-      // 列表里勾选区放在行最前面（不占网格的列，见 app.css .match-row .pick-cell）
-      if (viewMode === "list") card.prepend(pickCell);
-      box.addEventListener("click", (e) => e.stopPropagation());
-      box.addEventListener("change", () => {
-        box.checked ? picked.add(r.match_id) : picked.delete(r.match_id);
-        card.classList.toggle("picked", box.checked);
-        sync();
-      });
-      grid.append(card);
+            el("span", {}, modeTag(r.game_mode, r.lobby_type, r.league)),
+            // 一格写完：自己的比赛「英雄 胜负 战绩 评选」，别人的比赛两边比分（原来自己的比赛战绩、MVP、胜负各一列，2026-12-09 合成一格）
+            el("span", { class: "hero" }, heroLine),
+            el("span", { class: "num muted" }, r.duration == null ? "—" : clock(r.duration)),
+            el("span", { class: "num muted" }, r.start_time ? date(r.start_time) : ""),
+            el("span", {}, recorded.has(r.match_id) ? el("span", { class: "rec" }, t("home.recorded", { n: recorded.get(r.match_id) })) : ""))
+          : el("div", { class: `match-card${box.checked ? " picked" : ""}`, onclick: () => openMatch(r.match_id) },
+          el("div", { class: "pic" },
+            mine ? heroPic(r.my_hero) : r.error ? el("div", { class: "hero-pic hero-fallback" }, t("list.unreadable")) : r.lineup ? lineupPic(r) : kindIcon(r.game_mode, r.lobby_type, r.league, true),
+            recorded.has(r.match_id) ? el("span", { class: "rec" }, t("home.recorded", { n: recorded.get(r.match_id) })) : null,
+          ),
+          // 下面两行，每行左右对齐、按中线对齐（2026-11-20 用户定）：第一行比赛 ID、游戏模式、时长；第二行和列表那一格一样，右边日期。
+          // 胜负原来是大图左上角的角标，2026-12-09 写进第二行（selfTag）后去掉。
+          // 原来左边 ID 和英雄、右边时长和日期各成一列，模式标签贴在 ID 后面比数字高、往上翘；试过挪到图片左上，用户说还是放下面好
+          el("div", { class: "info" },
+            el("div", { class: "line" },
+              el("span", { class: "id" }, String(r.match_id)),
+              modeTag(r.game_mode, r.lobby_type, r.league),
+              el("span", { class: "stats" }, r.duration == null ? "—" : clock(r.duration))),
+            el("div", { class: "line" },
+              // 放不下时只有英雄名、队名省略，胜负、战绩、评选不缩，右边日期不会被压住（2026-12-01：英文英雄名长，MVP 压到了日期上）
+              el("span", { class: "hero" }, el("span", { class: "hn" }, heroLine)),
+              el("span", { class: "stats" }, r.start_time ? date(r.start_time) : "")),
+          ),
+          pickCell,
+        );
+        // 列表里勾选区放在行最前面（不占网格的列，见 app.css .match-row .pick-cell）
+        if (viewMode === "list") card.prepend(pickCell);
+        box.addEventListener("click", (e) => e.stopPropagation());
+        box.addEventListener("change", () => {
+          box.checked ? picked.add(r.match_id) : picked.delete(r.match_id);
+          card.classList.toggle("picked", box.checked);
+          sync();
+        });
+        grid.append(card);
+      }
     }
     tableBox.replaceChildren(grid);
     sync();
