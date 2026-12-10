@@ -9,6 +9,9 @@ export function describe(e) {
     case "waiting_for_steam": return t("ev.waitSteam");
     case "launching_game": return t("ev.launch", { args: e.args.join(" ") });
     case "replay_loaded": return t("ev.loaded");
+    // 合集换下一场、某场没录成（2026-12-10 起）
+    case "match_started": return t("ev.match", { n: e.n, total: e.total, id: e.match_id });
+    case "match_failed": return t("ev.matchFailed", { n: e.n, id: e.match_id, reason: e.fail ? t(`rec.fail.${e.fail}`) : e.reason });
     case "recording": return t("ev.recording", { encoder: e.encoder });
     case "clip_started": return t("ev.clip", { n: e.n, total: e.total, name: e.name });
     case "segment_started": return t("ev.segment", { from: clock(e.from), to: clock(e.to) });

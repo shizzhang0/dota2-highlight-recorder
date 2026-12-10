@@ -21,6 +21,8 @@ impl Host for Console {
             }
             Event::WaitingForSteam => println!("已打开 Steam，等它登录好（没登录的话请登录），好了会自动继续；按 Ctrl+C 取消。"),
             Event::LaunchingGame { args } => println!("启动游戏：{}", args.join(" ")),
+            Event::MatchStarted { n, total, match_id } => println!("第 {n}/{total} 场：比赛 {match_id}"),
+            Event::MatchFailed { n, match_id, reason, .. } => println!("第 {n} 场（比赛 {match_id}）没录成：{reason}，接着录下一场"),
             Event::ReplayLoaded
             | Event::SegmentStarted { .. }
             | Event::SegmentProgress { .. }

@@ -29,6 +29,9 @@ pub struct Run {
     /// 英雄内部名（不带前缀）
     pub hero: String,
     pub player_name: String,
+    /// 这名玩家的终场战绩（击杀、死亡、助攻），和片头上的一样，集锦封面用。2026-12-10 起才记
+    #[serde(default)]
+    pub kda: Option<[u32; 3]>,
     /// 录的是不是"我"（`account::me`）。已录视频页 2026-11-15 起不再显示，照样记着
     pub is_me: bool,
     /// 这次选了要录的片段
@@ -157,6 +160,9 @@ pub struct PlayerRecord {
     player: usize,
     hero: String,
     player_name: String,
+    /// 终场战绩（击杀、死亡、助攻），集锦封面上写（2026-12-10）。记录里没有（之前录的）就读本地录像的计分板，
+    /// 录像也没了为 None
+    kda: Option<[u32; 3]>,
     /// 按开始时间排序
     clips: Vec<ClipRecord>,
     /// 拼过的集锦，最近拼的在前。不同种类文件名不同，各留一个；同一种重拼覆盖同一个文件
@@ -251,12 +257,16 @@ fn summarize(match_id: u64, runs: &[&Run]) -> MatchRecord {
                     player: run.player,
                     hero: run.hero.clone(),
                     player_name: run.player_name.clone(),
+                    kda: None,
                     clips: Vec::new(),
                     compilations: Vec::new(),
                 });
                 players.last_mut().unwrap()
             }
         };
+        if run.kda.is_some() {
+            p.kda = run.kda;
+        }
         // 后录的覆盖先录的：序号用最新的，文件只在这次录成时更新
         for c in &run.clips {
             let file = c.path.as_deref().map(FileRecord::new);
@@ -299,6 +309,9 @@ fn summarize(match_id: u64, runs: &[&Run]) -> MatchRecord {
     }
     let inside = in_products(runs);
     for p in &mut players {
+        if p.kda.is_none() {
+            p.kda = crate::matches::final_kda(match_id, p.player);
+        }
         p.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
         for c in &mut p.clips {
             c.in_product = inside.contains(&c.file_name);
@@ -462,16 +475,16 @@ fn thumbs_dir() -> Option<PathBuf> {
     std::env::var("LOCALAPPDATA").ok().map(|d| PathBuf::from(d).join(r"dota2-highlight-recorder\thumbs"))
 }
 
-/// 视频的缩略图（"已录视频"页用）：从第 4 秒（短视频取一半处）取一帧，400 像素宽。
-/// 按路径、大小、修改时间缓存，视频重录了就重新取。返回 `data:image/jpeg;base64,…`，页面直接当图片地址用
+/// 视频的缩略图（"已录视频"页用）：从第 4 秒（`at` 给了就从第 `at` 秒；短视频取一半处）取一帧，400 像素宽。
+/// 合集取第 7 秒（片头标题卡和第一场的换场标签都过了），压暗了当封面底图（2026-12-10）。按路径、大小、修改时间、取第几秒缓存，视频重录了就重新取。返回 `data:image/jpeg;base64,…`，页面直接当图片地址用
 #[tauri::command]
-pub async fn video_thumb(path: String) -> Result<String, String> {
+pub async fn video_thumb(path: String, at: Option<f32>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use std::hash::{Hash, Hasher};
         let video = PathBuf::from(&path);
         let meta = std::fs::metadata(&video).map_err(|_| crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })))?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&path, meta.len(), meta.modified().ok()).hash(&mut h);
+        (&path, meta.len(), meta.modified().ok(), at.map(f32::to_bits)).hash(&mut h);
         let dir = thumbs_dir().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let jpg = dir.join(format!("{:016x}.jpg", h.finish()));
@@ -480,7 +493,7 @@ pub async fn video_thumb(path: String) -> Result<String, String> {
             let given = settings.ffmpeg.trim();
             let ff = media::ffmpeg::Ffmpeg::locate((!given.is_empty()).then(|| Path::new(given))).map_err(|e| format!("{e:#}"))?;
             let secs = media::mp4_duration(&video).unwrap_or(8.0) as f32;
-            ff.thumbnail(&video, 4f32.min(secs / 2.0), 400, &jpg).map_err(|e| format!("{e:#}"))?;
+            ff.thumbnail(&video, at.unwrap_or(4.0).min(secs / 2.0), 400, &jpg).map_err(|e| format!("{e:#}"))?;
         }
         let bytes = std::fs::read(&jpg).map_err(|e| e.to_string())?;
         Ok(format!("data:image/jpeg;base64,{}", base64(&bytes)))
@@ -542,6 +555,7 @@ mod tests {
             player,
             hero: "slark".into(),
             player_name: String::new(),
+            kda: None,
             is_me: false,
             clips,
             compilation: None,

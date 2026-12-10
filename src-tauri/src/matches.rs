@@ -104,6 +104,13 @@ fn final_of(match_id: u64) -> Option<replay::FinalState> {
     final_state(&path, match_id, modified)
 }
 
+/// 本地录像终场计分板上这名玩家的击杀、死亡、助攻（高光视频页上 2026-12-10 之前录的集锦封面用），
+/// 录像不在或读不到为 None。和首页列表共用缓存，读过的很快
+pub fn final_kda(match_id: u64, player: usize) -> Option<[u32; 3]> {
+    let s = final_of(match_id)?.scores.get(player).copied()?;
+    Some([s.kills, s.deaths, s.assists])
+}
+
 /// 本地录像的比赛类型（天梯 / 普通匹配……），录像不在或读不到为 None
 pub fn lobby_type(match_id: u64) -> Option<u32> {
     final_of(match_id)?.lobby_type

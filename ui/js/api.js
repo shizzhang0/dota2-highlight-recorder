@@ -27,7 +27,8 @@ export const plan = (matchId, player, rules, lang) => invoke("plan", { matchId, 
 export const defaultRules = () => invoke("default_rules");
 export const heroNames = (language) => invoke("hero_names", { language });
 export const reveal = (path) => invoke("reveal", { path });
-export const videoThumb = (path) => invoke("video_thumb", { path });
+// `at`：取第几秒的画面；不给就是第 4 秒（短视频取中间）。合集取第 7 秒当封面底图
+export const videoThumb = (path, at = null) => invoke("video_thumb", { path, at });
 export const openFile = (path) => invoke("open_file", { path });
 export const videoUrl = (path) => invoke("video_url", { path });
 // 应用日志（d2hr.log）：界面只能写「播放」「界面」两类
@@ -41,6 +42,17 @@ export const deleteVideo = (matchId, player, path) => invoke("delete_video", { m
 // `products`：「推荐」选的成品标识，不空时按成品录（`clips` 是它们用到的片段，进度页显示用）；空时录「自定义」勾的 `clips`
 export const startRecording = (matchId, player, clips, products, camera, compile, lang) => invoke("start_recording", { matchId, player, clips, products, camera, compile, lang });
 export const stopRecording = () => invoke("stop_recording");
+// 合集（2026-12-10 起，Rust 侧 compilation.rs）：待录片段、加入（比赛页「自定义」勾的片段序号）、移出（`start` 为 null 时整场移出）、
+// 换场次顺序（`by` 往前为负）、清空、改名；做好的合集和删除；开始录（`onlyRecorded`：不录了，只用已经录好的片段合成）
+export const compilationDraft = () => invoke("compilation_draft");
+export const compilationAdd = (matchId, player, rules, clips) => invoke("compilation_add", { matchId, player, rules, clips });
+export const compilationRemove = (matchId, player, start = null) => invoke("compilation_remove", { matchId, player, start });
+export const compilationMove = (matchId, player, by) => invoke("compilation_move", { matchId, player, by });
+export const compilationClear = () => invoke("compilation_clear");
+export const compilationRename = (name) => invoke("compilation_rename", { name });
+export const compilations = () => invoke("compilations");
+export const deleteCompilation = (path) => invoke("delete_compilation", { path });
+export const startCompilation = (camera, onlyRecorded, lang) => invoke("start_compilation", { camera, onlyRecorded, lang });
 export const answerConfirm = (id, yes) => invoke("answer_confirm", { id, yes });
 export const isRecording = () => invoke("is_recording");
 // 上一次录制的结果（录完没收到 record-finished 时用）；还在录为 null

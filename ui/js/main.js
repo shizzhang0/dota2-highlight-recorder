@@ -1,4 +1,4 @@
-// 入口：读设置和语言，顶部固定导航（本地录像 · 已录视频 · 设置），在各页之间切换。交互见 docs/app-interaction.md
+// 入口：读设置和语言，顶部固定导航（比赛录像、高光视频、合集、设置），在各页之间切换。交互见 docs/app-interaction.md
 import { applyStatic, loadLang, resolve, t } from "./i18n.js";
 import { loadSettings, settings } from "./state.js";
 import { setHeroNames } from "./format.js";
@@ -6,7 +6,8 @@ import * as api from "./api.js";
 import { showHome } from "./list.js";
 import { mountDownloads } from "./downloads.js";
 import { showMatch } from "./match.js";
-import { confirmBusy, confirmStart, recordingMatch, showRecording, showRecordingFailed, startRecording } from "./record.js";
+import { confirmBusy, confirmStart, recordingMatch, showRecording, showRecordingFailed, startCompilation, startRecording } from "./record.js";
+import { showCompile } from "./compile.js";
 import { showVideos } from "./videos.js";
 import { leaveSettings, showSettings } from "./settings.js";
 import { checkUpdate, onUpdate } from "./update.js";
@@ -35,40 +36,56 @@ const navButtons = [...document.querySelectorAll("[data-nav]")];
 const badge = document.getElementById("recording-badge");
 const gameStatus = document.getElementById("game-status");
 const quitBtn = document.getElementById("quit-game");
+const cmpCount = document.querySelector("[data-nav=compile] .cmp-n");
 
-/** 当前页：home / match {id, from?（"videos" = 从已录视频进来）, player?, preselect?, preselectProducts?} / videos / settings / recording */
+/** 当前页：home / match {id, from?（"videos" = 从已录视频进来，"compile" = 从合集页进来）, player?, preselect?, preselectProducts?} /
+ * videos / compile / settings / recording */
 let current = { name: "home" };
 
 const nav = {
   home: () => go({ name: "home" }),
   openMatch: (id, extra = {}) => go({ name: "match", id, ...extra }),
   videos: () => go({ name: "videos" }),
+  compile: () => go({ name: "compile" }),
   settings: () => go({ name: "settings" }),
   record,
+  cmpChanged: setCmpCount,
 };
+
+/** 导航「合集」上的数字：待录片段有几段，没有就不显示 */
+function setCmpCount(draft) {
+  cmpCount.hidden = !draft?.clips;
+  cmpCount.textContent = String(draft?.clips ?? 0);
+}
+const refreshCmpCount = () => api.compilationDraft().then(setCmpCount).catch(() => {});
 
 function render() {
   for (const b of navButtons) {
     const page = b.dataset.nav;
     // 比赛页算在它是从哪进来的那一项下面
-    const at = current.name === "match" ? (current.from === "videos" ? "videos" : "home") : current.name;
+    const at = current.name === "match" ? (current.from === "videos" || current.from === "compile" ? current.from : "home") : current.name;
     b.classList.toggle("active", page === at);
   }
   badge.classList.toggle("active", current.name === "recording");
   // 内容区自己滚（导航栏不动），换页时回到顶上
   view.scrollTop = 0;
   switch (current.name) {
-    case "recording": return showRecording(view, { onVideos: nav.videos, onRetry: retry });
+    case "recording": return showRecording(view, {
+      onVideos: nav.videos,
+      onRetry: retry,
+      cmp: { back: nav.compile, retry: () => recordCompilation({}), useRecorded: () => recordCompilation({ onlyRecorded: true }) },
+    });
+    case "compile": return showCompile(view, { ...nav, dialog: confirmDialog, recordCompilation, recordingPage: () => go({ name: "recording" }) });
     case "settings": return showSettings(view, { onSaved: settingsSaved });
     case "match": {
-      const fromVideos = current.from === "videos";
+      const from = current.from;
       return showMatch(view, current.id, {
         ...nav,
         player: current.player,
         preselect: current.preselect,
         preselectProducts: current.preselectProducts,
-        back: fromVideos ? nav.videos : nav.home,
-        backLabel: t(fromVideos ? "nav.backVideos" : "nav.backMatches"),
+        back: from === "videos" ? nav.videos : from === "compile" ? nav.compile : nav.home,
+        backLabel: t(from === "videos" ? "nav.backVideos" : from === "compile" ? "rec.cmp.backCmp" : "nav.backMatches"),
       });
     }
     case "videos": return showVideos(view, { ...nav, dialog: confirmDialog });
@@ -149,6 +166,55 @@ async function record(request) {
   await started;
 }
 
+/** 录合集（2026-12-10 起）：合集页的「开始录制」（`camera` 是那里选的镜头），录制结果页的「重试没录成的」（录还没录的）、
+ * 「用已录的合成」（`onlyRecorded`：不录了，只用录好的片段合成，不启动游戏，所以不用确认）。镜头没给就用上次的 */
+async function recordCompilation({ camera = settings.camera, onlyRecorded = false }) {
+  const busy = recordingMatch();
+  if (busy !== null) {
+    if (await confirmBusy(confirmDialog, busy)) go({ name: "recording" });
+    return;
+  }
+  let draft;
+  try {
+    draft = await api.compilationDraft();
+  } catch (e) {
+    alert(e.message);
+    return;
+  }
+  const todo = draft.groups.filter((g) => g.clips.some((c) => !c.recorded));
+  if (!onlyRecorded && todo.length) {
+    const count = todo.reduce((a, g) => a + g.clips.filter((c) => !c.recorded).length, 0);
+    const minutes = (draft.estimated_secs / 60).toFixed(1);
+    if (!(await confirmStart(confirmDialog, { count, matches: todo.length, secs: draft.secs, minutes }))) return;
+  }
+  setRecording(true);
+  const started = startCompilation(confirmDialog, {
+    draft,
+    camera: camera === "player_view" ? "player_view" : "hero_chase",
+    onlyRecorded,
+    onFinished: (f) => {
+      setRecording(false);
+      // 有场次没录成：导航上留一个「待处理」，点了回到录制结果页选重试还是用已录的合成
+      if (!f.error && !f.cancelled && f.failed?.length) {
+        badge.hidden = false;
+        badge.textContent = t("nav.pending");
+      }
+      refreshCmpCount();
+      if (current.name === "videos" || current.name === "compile") render();
+      pollGame();
+    },
+    onFailed: (message) => {
+      setRecording(false);
+      if (current.name !== "recording") return;
+      current = { name: "compile" };
+      showRecordingFailed(view, message, render);
+    },
+  });
+  current = { name: "recording" };
+  render();
+  await started;
+}
+
 /** 录制用的游戏还开着时，导航栏右侧显示"游戏运行中 · 退出" */
 async function pollGame() {
   if (recordingMatch() !== null) return;
@@ -192,10 +258,12 @@ async function start() {
     b.addEventListener("click", () => {
       if (b.dataset.nav === "settings") nav.settings();
       else if (b.dataset.nav === "videos") nav.videos();
+      else if (b.dataset.nav === "compile") nav.compile();
       else nav.home();
     });
   }
   render();
+  refreshCmpCount();
   pollGame();
   setInterval(pollGame, 3000);
   // 启动时查一次更新：有新版在导航的"设置"上亮一个点，更新按钮在设置页的「关于」里

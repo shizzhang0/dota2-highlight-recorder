@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod compilation;
 mod history;
 mod log;
 mod matches;
@@ -46,6 +47,7 @@ fn main() {
             matches::hero_names,
             matches::reveal,
             record::start_recording,
+            record::start_compilation,
             record::stop_recording,
             record::answer_confirm,
             record::is_recording,
@@ -55,6 +57,14 @@ fn main() {
             account::accounts,
             account::set_account,
             history::recorded_matches,
+            compilation::compilation_draft,
+            compilation::compilation_add,
+            compilation::compilation_remove,
+            compilation::compilation_move,
+            compilation::compilation_clear,
+            compilation::compilation_rename,
+            compilation::compilations,
+            compilation::delete_compilation,
             history::delete_video,
             history::open_file,
             video::video_url,
