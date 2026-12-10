@@ -3,14 +3,14 @@
 // 只放录好的视频（2026-11-20 用户定）：没录成的不记、也不提示「接着录」，要再录在录制结果页点「重新录」，或者去比赛页勾
 import * as api from "./api.js";
 import { t } from "./i18n.js";
-import { clock, collectionName, dim, el, heroIcon, heroKind, heroName, modeTag, productName, sceneTags, span } from "./format.js";
+import { clock, collectionName, date, dim, el, heroIcon, heroKind, heroName, heroPic, heroRender, modeTag, productName, sceneTags, span } from "./format.js";
 import { endPlayback, watchPlayback } from "./playlog.js";
 
 // 缩略图一张一张取：第一次要 ffmpeg 现取一帧，同时开十几个 ffmpeg 会卡；取过的有缓存，很快
 const thumbQueue = [];
 let thumbBusy = false;
-function loadThumb(img, path) {
-  thumbQueue.push([img, path]);
+function loadThumb(img, path, at = null) {
+  thumbQueue.push([img, path, at]);
   // 等这一轮把元素放进页面再开始，切走了的页面就不取了
   setTimeout(pumpThumbs, 0);
 }
@@ -18,10 +18,10 @@ async function pumpThumbs() {
   if (thumbBusy) return;
   thumbBusy = true;
   while (thumbQueue.length) {
-    const [img, path] = thumbQueue.shift();
+    const [img, path, at] = thumbQueue.shift();
     if (!img.isConnected) continue;
     try {
-      img.src = await api.videoThumb(path);
+      img.src = await api.videoThumb(path, at);
     } catch {
       img.hidden = true;
     }
@@ -101,8 +101,24 @@ export function videoTitle({ hero, kind, when, player, matchId }) {
   return [...heroKind(hero, kind, when), player ? dim(player) : null, matchId ? dim(String(matchId)) : null];
 }
 
+/** 集锦封面（2026-12-10 用户选的方案 B，和合集的片头标题卡一套）：视频第 4 秒的画面压暗做底，左边英雄立绘，
+ *  右边视频内容（金）、英雄名、战绩，排版照片头卡片。是界面上画的，视频文件不动，以前录的也一样显示。
+ *  战绩 2026-12-10 起录的时候记下；之前录的读本地录像，录像删了就不写战绩。
+ *  原来缩略图就是第 4 秒的画面，多半还在走路、对线，看不出是谁的什么视频 */
+function videoCover(v, img) {
+  const { p } = v;
+  img.classList.add("bg");
+  return el("div", { class: "cover" },
+    img,
+    heroRender(p.hero),
+    el("div", { class: "tx" },
+      el("div", { class: "k" }, [v.kind, v.when].filter(Boolean).join(" ")),
+      el("div", { class: "h" }, heroName(p.hero)),
+      p.kda ? el("div", { class: "kda" }, p.kda.join(" / ")) : null));
+}
+
 /** 一个视频一张卡片（2026-11-25 起高光视频页是一整片网格，不再按比赛分块）：
- *  缩略图（点了在应用里播放）：左上内容、右上模式、右下时长，录像删了左下「录像已删除」。
+ *  缩略图（点了在应用里播放）是封面（`videoCover`），右上模式、右下时长，录像删了左下「录像已删除」。
  *  下面两行四角对齐（2026-12-01 用户选的 ⑥）：左上英雄名（白）、右上比赛 ID（灰）；左下玩家名（灰）、右下「在文件夹中显示」和删除。
  *  这一块点了去比赛页、选好这个英雄。
  *  不用「·」分隔（2026-11-25 用户定）。
@@ -112,13 +128,13 @@ function videoCard(v, nav) {
   const { m, p, file } = v;
   const img = el("img", { alt: "" });
   const th = el("div", { class: "th", title: file.path },
-    img,
+    videoCover(v, img),
     file.exists ? el("div", { class: "play" }, el("span", {}, "▶")) : el("div", { class: "gone" }, t("videos.missingShort")),
     v.secs ? el("span", { class: "len" }, clock(v.secs)) : null,
     // 录像不在本地了：左下角小标签（视频照样能放，点进比赛页可以重新下载，2026-11-20 起）
     m.replay ? null : el("span", { class: "mid replay-gone" }, t("videos.replayGone")),
-    // 左上角：视频内容（击杀集锦、三杀 16:40），金色，和片头上的视频类型一个颜色（2026-11-25 用户选的 B）；老的单段还有场景标签
-    el("div", { class: "tags" }, el("span", { class: "kind-tag" }, [v.kind, v.when].filter(Boolean).join(" ")), v.clip ? sceneTags(v.clip) : null),
+    // 左上角原来是视频内容（击杀集锦、三杀，2026-11-25 用户选的 B），2026-12-10 起写在封面上，这里只剩老的单段的场景标签
+    v.clip ? el("div", { class: "tags" }, sceneTags(v.clip)) : null,
     // 右上角：模式标签（2026-12-01 从下面挪上来，给玩家名腾地方）
     el("div", { class: "corner-mode" }, modeTag(m.game_mode, m.lobby_type, m.league)),
   );
@@ -158,6 +174,56 @@ function videoCard(v, nav) {
         file.exists ? revealButton(file.path) : null,
         iconButton(TRASH_ICON, { class: "reveal del", title: t("videos.deleteOne.button"), onclick: remove })),
     ));
+}
+
+/** 合集封面的底图取第几秒：片头标题卡 3 秒（`media::intro::TITLE_SECS`），第一场的换场标签 2.6 秒起淡出，都过了 */
+const CMP_BG_AT = 7;
+
+/** 合集封面（2026-12-10 用户选的方案 B，和集锦封面一套）：排版照片头标题卡，画面压暗做底，
+ *  居中金色「DOTA 2 合集」、合集名、用到的英雄图一排（比赛多了自动缩小）。是界面上画的，视频文件不动。
+ *  之前直接用片头标题卡那一帧，缩小后字和英雄图都太小 */
+function compilationCover(c, img) {
+  img.classList.add("bg");
+  // 名字长（大约一行放不下 9 个中文字）就用小一号的字，和片头标题卡一样缩字号，最多两行
+  const width = [...c.name].reduce((w, ch) => w + (ch.charCodeAt(0) > 0x2e7f ? 1 : 0.55), 0);
+  return el("div", { class: "cover cmp" },
+    img,
+    el("div", { class: "tx" },
+      el("div", { class: "k" }, t("videos.cmpLabel")),
+      el("div", { class: width > 8.5 ? "h long" : "h" }, c.name),
+      el("div", { class: "row", style: `--n:${Math.max(c.matches.length, 1)}` }, c.matches.map((m) => heroPic(m.hero, "p")))));
+}
+
+/** 一个合集一张卡片（2026-12-10 起，在最上面一组「合集」里）：缩略图是封面（`compilationCover`），右下时长，点了播放；
+ *  下面两行和单场卡片一样：左上合集名、右上做好的日期；
+ *  左下用到的英雄小图标（不写几场，2026-12-10 用户定），右下「在文件夹中显示」和删除 */
+function compilationCard(c, nav) {
+  const img = el("img", { alt: "" });
+  const th = el("div", { class: "th", title: c.path },
+    compilationCover(c, img),
+    c.exists ? el("div", { class: "play" }, el("span", {}, "▶")) : el("div", { class: "gone" }, t("videos.missingShort")),
+    c.secs ? el("span", { class: "len" }, clock(c.secs)) : null);
+  if (c.exists) {
+    loadThumb(img, c.path, CMP_BG_AT);
+    th.addEventListener("click", () => play(c.path, [el("span", { class: "hk-hero" }, c.name), el("span", { class: "hk-kind" }, t("videos.cmpTag"))]));
+  }
+  const remove = async () => {
+    if (!(await askDelete(nav.dialog, t("videos.deleteOne.title"), t("videos.deleteOne.what", { name: c.name })))) return;
+    try {
+      await api.deleteCompilation(c.path);
+      nav.videos();
+    } catch (e) {
+      alert(e.message);
+    }
+  };
+  return el("div", { class: "vid" }, th,
+    el("div", { class: "cinfo" },
+      el("span", { class: "t", title: c.name }, c.name),
+      el("span", { class: "d" }, date(c.time).split(" ")[0]),
+      el("span", { class: "heroes" }, c.matches.map((m) => heroIcon(m.hero, true))),
+      el("span", { class: "acts" },
+        c.exists ? revealButton(c.path) : null,
+        iconButton(TRASH_ICON, { class: "reveal del", title: t("videos.deleteOne.button"), onclick: remove }))));
 }
 
 /** 一场比赛里一个英雄的所有视频：单段（2026-11-18 前留下的）和成品、集锦 */
@@ -200,19 +266,31 @@ function askDelete(dialog, title, what) {
  *  窗口宽的时候右边大半空着）。删视频只在卡片上一个一个删。录完的结果 2026-11-17 起在录制页上原地显示 */
 export async function showVideos(view, nav) {
   view.replaceChildren(el("div", { class: "loading" }, "…"));
-  const list = await api.recordedMatches().catch((e) => {
-    view.replaceChildren(el("div", { class: "card error" }, e.message));
-    return null;
-  });
+  const [list, made] = await Promise.all([
+    api.recordedMatches().catch((e) => {
+      view.replaceChildren(el("div", { class: "card error" }, e.message));
+      return null;
+    }),
+    api.compilations().catch(() => []),
+  ]);
   if (!list) return;
   // 标题旁不写「5 场比赛 · 6 个视频」（2026-11-25 用户定，和比赛录像页一起去掉）
   const head = () => el("div", { class: "page-head" }, el("h1", {}, t("nav.videos")));
   const all = list.flatMap((m) => m.players.flatMap((p) => heroVideos(m, p)));
-  if (!all.length) {
+  if (!all.length && !made.length) {
     view.replaceChildren(head(), el("div", { class: "card" }, el("p", { class: "muted", style: "margin:0" }, t("videos.empty"))));
     return;
   }
   all.sort((a, b) => b.time - a.time);
+  // 有合集时分两组：最上面「合集」，下面「集锦」（单场的视频，2026-12-10 用户定，起初叫「单场视频」）；没有合集就和原来一样一整片
+  const singles = all.length ? el("div", { class: "vid-grid" }, all.map((v) => videoCard(v, nav))) : "";
+  if (!made.length) {
+    view.replaceChildren(head(), singles);
+    return;
+  }
   view.replaceChildren(head(),
-    el("div", { class: "vid-grid" }, all.map((v) => videoCard(v, nav))));
+    el("div", { class: "vgroup" }, t("videos.group.cmp")),
+    el("div", { class: "vid-grid" }, made.map((c) => compilationCard(c, nav))),
+    all.length ? el("div", { class: "vgroup" }, t("videos.group.single")) : "",
+    singles);
 }

@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
     let layer = ff.intro_layer(&card, w, h, &dir)?;
     let music = (!tracks.is_empty()).then(|| Music { tracks: tracks.iter().map(PathBuf::from).collect(), level: MusicLevel::from_key(level) });
     let t0 = std::time::Instant::now();
-    let used = ff.compile(ff.pick_codec(), &parts, Some((&layer, h)), music.as_ref(), Path::new(out), &mut |s, t| {
+    let used = ff.compile(ff.pick_codec(), &parts, &[media::intro::Layer { png: &layer, part: 0, hide_at: media::intro::HIDE_AT }], music.as_ref(), Path::new(out), &mut |s, t| {
         eprint!("\r已编码 {s:.1} / {t:.1} 秒");
         true
     })?;

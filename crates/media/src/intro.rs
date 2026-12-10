@@ -12,6 +12,7 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
+use crate::encode::Codec;
 use crate::ffmpeg::Ffmpeg;
 
 /// 片头卡片上的内容
@@ -29,12 +30,38 @@ pub struct Card {
     pub render: Option<Vec<u8>>,
 }
 
+/// 合集开头的标题卡（2026-12-10 和用户一起定的样式）：第一段的一帧模糊、压暗做底，中间金色小字（「DOTA 2 合集」）、
+/// 大号合集名，下面一排每场比赛的英雄图和英雄名。不写场数和日期（用户：这个地方数字去掉）
+#[derive(Debug, Clone)]
+pub struct Title {
+    /// 金色小字
+    pub label: String,
+    /// 合集名
+    pub name: String,
+    /// 每场比赛的英雄：16:9 的英雄图（安装包里的 `img/heroes/<英雄>.webp`，没有为 None）和显示名
+    pub heroes: Vec<(Option<Vec<u8>>, String)>,
+}
+
+/// 标题卡多长（秒）
+pub const TITLE_SECS: f64 = 3.0;
+
 /// 卡片出现、滑入、停住、淡出的时间（秒）
 pub const SHOW_AT: f64 = 0.3;
 pub const SLIDE: f64 = 0.45;
 pub const FADE_IN: f64 = 0.4;
 pub const HIDE_AT: f64 = 3.2;
 pub const FADE_OUT: f64 = 0.5;
+/// 合集每换一场比赛出的小标签（只有立绘、英雄名、玩家名）停得短一些：从这一场开头算起这么多秒开始淡出
+pub const TAG_HIDE_AT: f64 = 2.6;
+
+/// 叠在成品上的一张卡片（片头、合集的换场标签）：从第 `part` 段开头起算，`SHOW_AT` 秒滑进来，`hide_at` 秒开始淡出
+#[derive(Debug, Clone, Copy)]
+pub struct Layer<'a> {
+    /// `Ffmpeg::intro_layer` 画的透明 PNG，和视频一样大
+    pub png: &'a Path,
+    pub part: usize,
+    pub hide_at: f64,
+}
 /// 从左边滑进来的距离（1080 高时的像素）
 pub const SLIDE_PX: f64 = 90.0;
 /// 成品短于这么多秒就不加片头（卡片会盖住大半个视频）
@@ -87,7 +114,8 @@ impl Ffmpeg {
             .context("量不出文字宽度")
     }
 
-    /// 画出片头图层：`w`×`h` 的透明 PNG，写到 `dir/intro.png`。`dir` 放中间文件，调用方负责删
+    /// 画出片头图层：`w`×`h` 的透明 PNG，写到 `dir/intro.png`。`dir` 放中间文件，调用方负责删。
+    /// 视频类型和战绩都空着时是合集的换场标签（2026-12-10）：只有立绘、英雄名、玩家名，黑底矮一点
     pub fn intro_layer(&self, card: &Card, w: u32, h: u32, dir: &Path) -> Result<PathBuf> {
         let Some((bold, regular)) = fonts() else { bail!("系统里没有微软雅黑（msyh.ttc / msyhbd.ttc）") };
         std::fs::create_dir_all(dir).context("建不了片头的临时文件夹")?;
@@ -96,8 +124,9 @@ impl Ffmpeg {
         // 没有立绘时字往左挪到立绘的位置
         let dx = if card.render.is_some() { 0.0 } else { -262.0 };
         let has_player = card.player.is_some();
-        // 黑底的上下边（1080 高时）：没有玩家那一行就短一截
-        let (top, bottom) = (490.0, if has_player { 800.0 } else { 752.0 });
+        let tag = card.kind.is_empty() && card.kda.is_empty();
+        // 黑底的上下边（1080 高时）：没有玩家那一行就短一截；换场标签上面没有视频类型那一行
+        let (top, bottom) = (if tag { 510.0 } else { 490.0 }, if has_player { 800.0 } else { 752.0 });
 
         // 英雄名太长就缩小字号
         let hero_file = text(dir, "hero.txt", &card.hero)?;
@@ -105,7 +134,7 @@ impl Ffmpeg {
         let width = self.text_width(dir, &bold, full, "hero.txt").unwrap_or(0) as f64;
         let size = if width > HERO_MAX_W * s { (HERO_SIZE * HERO_MAX_W * s / width).max(HERO_MIN) } else { HERO_SIZE };
         // 缩小后底边对齐原来的位置
-        let hero_y = 584.0 + (HERO_SIZE - size) * 0.85;
+        let hero_y = if tag { 592.0 } else { 584.0 } + (HERO_SIZE - size) * 0.85;
 
         let mut cmd = self.command();
         cmd.current_dir(dir);
@@ -127,13 +156,16 @@ impl Ffmpeg {
         let draw = |file: String, font: &Path, x: f64, y: f64, size: f64, color: &str| {
             format!("drawtext=fontfile={}:{file}:x={}:y={}:fontsize={}:fontcolor={color}:{SHADOW}", filter_path(font), px(x + dx), px(y), px(size))
         };
-        let mut texts = vec![
-            draw(text(dir, "kind.txt", &card.kind)?, &bold, 326.0, 542.0, 28.0, GOLD),
-            draw(hero_file, &bold, 322.0, hero_y, size, "white"),
-            draw(text(dir, "kda.txt", &card.kda)?, &bold, 326.0, 670.0, 28.0, KDA_COLOR),
-        ];
+        let mut texts = Vec::new();
+        if !tag {
+            texts.push(draw(text(dir, "kind.txt", &card.kind)?, &bold, 326.0, 542.0, 28.0, GOLD));
+        }
+        texts.push(draw(hero_file, &bold, 322.0, hero_y, size, "white"));
+        if !tag {
+            texts.push(draw(text(dir, "kda.txt", &card.kda)?, &bold, 326.0, 670.0, 28.0, KDA_COLOR));
+        }
         if let Some(name) = &card.player {
-            texts.push(draw(text(dir, "player.txt", name)?, &regular, 326.0, 718.0, 26.0, "white"));
+            texts.push(draw(text(dir, "player.txt", name)?, &regular, 326.0, if tag { 690.0 } else { 718.0 }, 26.0, "white"));
         }
         g += &format!("[{last}]{}", texts.join(","));
         let out = dir.join("intro.png");
@@ -147,18 +179,121 @@ impl Ffmpeg {
         }
         Ok(out)
     }
+
+    /// 合集开头的标题卡（`Title`）：`TITLE_SECS` 秒、`w`×`h`、60 帧的视频，声音是静音（从 `first` 的声音轨取、音量调成 0，
+    /// 采样率和后面的片段一样）。底图是 `first` 第 1 秒的一帧。`dir` 放中间文件，调用方负责删
+    pub fn title_clip(&self, codec: Codec, t: &Title, first: &Path, w: u32, h: u32, dir: &Path) -> Result<PathBuf> {
+        let Some((bold, regular)) = fonts() else { bail!("系统里没有微软雅黑（msyh.ttc / msyhbd.ttc）") };
+        std::fs::create_dir_all(dir).context("建不了标题卡的临时文件夹")?;
+        let first = std::path::absolute(first).context("片段路径不对")?;
+        let s = h as f64 / 1080.0;
+        let px = |v: f64| (v * s).round() as i64;
+        // 下面按 1080 高设计，宽度也换算成设计单位
+        let width = w as f64 / s;
+
+        // 合集名太长就缩小字号，最宽 1600
+        let name_file = text(dir, "name.txt", &t.name)?;
+        let (mut name_size, max_w) = (87.0, 1600.0);
+        if let Ok(measured) = self.text_width(dir, &bold, px(name_size) as u32, "name.txt")
+            && measured as f64 > max_w * s
+        {
+            name_size = (name_size * max_w * s / measured as f64).max(44.0);
+        }
+        // 英雄图一排，最宽 1700，放不下就缩小
+        let n = t.heroes.len();
+        let gap = 27.0;
+        let pic_w = if n == 0 { 0.0 } else { ((1700.0 - gap * (n - 1) as f64) / n as f64).min(225.0) };
+        let pic_h = pic_w * 126.0 / 225.0;
+        let row_w = pic_w * n as f64 + gap * n.saturating_sub(1) as f64;
+        let (label_size, cap_size) = (28.0, 22.0);
+        // 整块竖直居中
+        let block = label_size * 1.3 + 12.0 + name_size * 1.3 + if n > 0 { 54.0 + pic_h + 12.0 + cap_size * 1.3 } else { 0.0 };
+        let label_y = (1080.0 - block) / 2.0;
+        let name_y = label_y + label_size * 1.3 + 12.0;
+        let row_y = name_y + name_size * 1.3 + 54.0;
+        let cap_y = row_y + pic_h + 12.0;
+
+        let mut cmd = self.command();
+        cmd.current_dir(dir).args(["-ss", "1", "-i"]).arg(&first);
+        // 底图：模糊、压暗，四周再暗一些
+        let mut g = format!(
+            "[0:v]scale={w}:{h},setsar=1,gblur=sigma={},colorchannelmixer=rr=0.45:gg=0.45:bb=0.45,vignette=angle=PI/4,format=rgba[b0];",
+            (6.0 * s).max(1.0)
+        );
+        let mut last = "b0".to_string();
+        let border = px(1.5).max(1);
+        let mut input = 1;
+        let mut texts = vec![
+            format!("drawtext=fontfile={}:{}:x=(w-text_w)/2:y={}:fontsize={}:fontcolor={GOLD}:{SHADOW}", filter_path(&bold), text(dir, "label.txt", &t.label)?, px(label_y), px(label_size)),
+            format!("drawtext=fontfile={}:{name_file}:x=(w-text_w)/2:y={}:fontsize={}:fontcolor=white:{SHADOW}", filter_path(&bold), px(name_y), px(name_size)),
+        ];
+        for (i, (pic, hero)) in t.heroes.iter().enumerate() {
+            let x = (width - row_w) / 2.0 + i as f64 * (pic_w + gap);
+            if let Some(bytes) = pic {
+                let file = format!("pic{i}.webp");
+                std::fs::write(dir.join(&file), bytes).context("写英雄图失败")?;
+                cmd.args(["-i", &file]);
+                g += &format!(
+                    "[{input}:v]scale={}:{},format=rgba,pad=w=iw+{b2}:h=ih+{b2}:x={border}:y={border}:color=0xffffff@0.3[p{i}];[{last}][p{i}]overlay={}:{}[b{}];",
+                    px(pic_w),
+                    px(pic_h),
+                    px(x) - border,
+                    px(row_y) - border,
+                    i + 1,
+                    b2 = border * 2,
+                );
+                last = format!("b{}", i + 1);
+                input += 1;
+            }
+            texts.push(format!(
+                "drawtext=fontfile={}:{}:x={}-text_w/2:y={}:fontsize={}:fontcolor=white:{SHADOW}",
+                filter_path(&regular),
+                text(dir, &format!("hero{i}.txt"), hero)?,
+                px(x + pic_w / 2.0),
+                px(cap_y),
+                px(cap_size)
+            ));
+        }
+        g += &format!("[{last}]{}", texts.join(","));
+        let o = cmd.args(["-filter_complex", &g, "-frames:v", "1", "card.png"]).stdin(Stdio::null()).output().context("运行不了 ffmpeg")?;
+        if !o.status.success() {
+            bail!("ffmpeg 画标题卡出错：{}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+
+        // 一张图循环成几秒的画面；声音取第一段开头一点、音量调成 0、补静音到同样长
+        let secs = format!("{TITLE_SECS:.2}");
+        let out = dir.join("title.mp4");
+        let o = self
+            .command()
+            .current_dir(dir)
+            .args(["-loop", "1", "-framerate", "60", "-t", &secs, "-i", "card.png", "-i"])
+            .arg(&first)
+            .args(["-filter_complex", &format!("[1:a]atrim=end=0.1,volume=0,apad,atrim=end={secs}[a]"), "-map", "0:v", "-map", "[a]", "-t", &secs, "-c:v", codec.name()])
+            .args(codec.quality_args())
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "title.mp4"])
+            .stdin(Stdio::null())
+            .output()
+            .context("运行不了 ffmpeg")?;
+        if !o.status.success() {
+            bail!("ffmpeg 做标题卡视频出错：{}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        Ok(out)
+    }
 }
 
-/// 片头动画的滤镜：图层输入 `input` 淡入淡出、从左边滑进来，叠在 `[main]` 上，输出 `[out]`。`h` 是视频高度
-pub(crate) fn overlay_graph(input: usize, main: &str, out: &str, h: u32) -> String {
+/// 卡片动画的滤镜：图层输入 `input` 淡入淡出、从左边滑进来，叠在 `[main]` 上，输出 `[out]`。`h` 是视频高度，
+/// `at` 是从成品第几秒起算（片头是 0，合集的换场标签是那一场开头），`hide_at` 是从 `at` 起第几秒开始淡出
+pub(crate) fn overlay_graph(input: usize, main: &str, out: &str, h: u32, at: f64, hide_at: f64) -> String {
     let slide = (SLIDE_PX * h as f64 / 1080.0).round();
+    let shift = if at > 0.0 { format!(",setpts=PTS+{at:.3}/TB") } else { String::new() };
+    let show = if at > 0.0 { format!("{:.3}", at + SHOW_AT) } else { SHOW_AT.to_string() };
     format!(
-        "[{input}:v]format=rgba,fade=t=in:st={SHOW_AT}:d={FADE_IN}:alpha=1,fade=t=out:st={HIDE_AT}:d={FADE_OUT}:alpha=1[ovl];\
-         [{main}][ovl]overlay=x='-{slide}*pow(1-min(1\\,max(0\\,(t-{SHOW_AT})/{SLIDE}))\\,3)':y=0:eof_action=pass:format=auto[{out}];"
+        "[{input}:v]format=rgba,fade=t=in:st={SHOW_AT}:d={FADE_IN}:alpha=1,fade=t=out:st={hide_at}:d={FADE_OUT}:alpha=1{shift}[ovl{input}];\
+         [{main}][ovl{input}]overlay=x='-{slide}*pow(1-min(1\\,max(0\\,(t-{show})/{SLIDE}))\\,3)':y=0:eof_action=pass:format=auto[{out}];"
     )
 }
 
 /// 图层输入要循环多久（秒）：淡出完再多一点
-pub(crate) fn layer_secs() -> f64 {
-    HIDE_AT + FADE_OUT + 0.1
+pub(crate) fn layer_secs(hide_at: f64) -> f64 {
+    hide_at + FADE_OUT + 0.1
 }

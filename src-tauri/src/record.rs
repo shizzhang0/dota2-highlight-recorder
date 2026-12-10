@@ -148,6 +148,22 @@ struct Started {
 fn notify(app: &AppHandle, f: &Finished, lang: &str) {
     let en = lang.starts_with("en");
     let (title, body) = match (&f.error, &f.cancelled) {
+        // 合集有场次没录成：去应用里选重试还是用录好的合成
+        (None, None) if !f.failed.is_empty() => (
+            if en { "Some matches weren't recorded" } else { "有比赛没录成" }.to_owned(),
+            if en { "Open the app to retry them or use what was recorded." } else { "打开应用，可以重试没录成的，或者用已录的合成。" }.to_owned(),
+        ),
+        (None, Some(_)) if f.compilation => (
+            if en { "Recording stopped" } else { "录制已停止" }.to_owned(),
+            if en { "Recorded clips stay in the compilation." } else { "录好的片段留在合集里。" }.to_owned(),
+        ),
+        (None, None) if f.compilation => {
+            let mins = f.elapsed_secs / 60.0;
+            (
+                if en { "Recording finished" } else { "录制完成" }.to_owned(),
+                if en { format!("Compilation ready, {mins:.1} min") } else { format!("合集已生成，用时 {mins:.1} 分钟") },
+            )
+        }
         // 出错原因是中文原文（来自录制流程），英文界面只说去应用里看
         (Some(_), _) if en => ("Recording failed".to_owned(), "Open the app to see what went wrong.".to_owned()),
         (Some(e), _) => ("录制出错".to_owned(), e.clone()),
@@ -172,7 +188,12 @@ fn notify(app: &AppHandle, f: &Finished, lang: &str) {
 /// 录制结束（录完、停下或出错）时发给界面
 #[derive(Serialize, Clone)]
 pub struct Finished {
+    /// 录的是合集时为 0
     match_id: u64,
+    /// 录的是合集（2026-12-10 起，`start_compilation`）
+    compilation: bool,
+    /// 合集里没录成的场次
+    failed: Vec<FailedMatch>,
     /// 写录制记录失败的原因（界面提示一下，不影响已经录好的文件）
     history_error: Option<String>,
     files: Vec<PathBuf>,
@@ -191,8 +212,18 @@ pub struct Finished {
     game_open: bool,
     /// 这次实测的录制速度（每秒墙钟录多少秒画面）
     speed: Option<f32>,
-    /// 做好了几个成品（集锦、单个时刻、自定义集锦）；0 = 只有单段
+    /// 做好了几个成品（集锦、单个时刻、自定义集锦、合集）；0 = 只有单段
     products: usize,
+}
+
+/// 合集里没录成的一场
+#[derive(Serialize, Clone)]
+struct FailedMatch {
+    match_id: u64,
+    player: usize,
+    error: String,
+    /// 同 `Finished::error_kind`
+    error_kind: Option<&'static str>,
 }
 
 fn options(s: &Settings, outputs: Vec<pipeline::Output>) -> Options {
@@ -350,37 +381,12 @@ pub async fn start_recording(
     let estimated_secs: f32 = selected.iter().map(|s| s.clip.estimated_seconds(&p)).sum();
     let videos = o.outputs.iter().map(|x| x.name.clone()).collect();
     let _ = app.emit("record-started", Started { clips: selected.len(), estimated_secs, videos });
-    // 录制期间：进度窗跟着 Dota 窗口走（游戏一启动就出现）；点了停止就告诉界面"正在停下"（恢复设置要几秒）；
-    // 拦下了用户的操作就告诉进度窗，让用户知道"点了没用、也不影响录制"
-    let watcher = app.clone();
-    std::thread::spawn(move || {
-        let (mut stopping, mut blocked, mut overlay_at) = (false, 0, None);
-        while RUNNING.load(Ordering::SeqCst) {
-            if !stopping && let Some(reason) = cancel::pending() {
-                stopping = true;
-                let _ = watcher.emit("record-stopping", reason.describe());
-                hide_prompt(&watcher);
-            }
-            let now = game::input_guard::blocked();
-            if now != blocked {
-                blocked = now;
-                let _ = watcher.emit("record-blocked", now);
-            }
-            place_overlay(&watcher, &mut overlay_at);
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-    });
+    watch(&app);
     std::thread::spawn(move || {
         let host = AppHost { app: app.clone() };
         let time = crate::matches::now();
         let report = pipeline::run(&host, &r, player, &selected, &ff, &o);
-        // 记下这台机器的录制速度，下次估耗时用（明显不合理的不要）
-        // 录得太少（不到 `MIN_SPEED_SECS` 秒画面）时不记：只录几秒的话，一点卡顿就让速度差很多
-        if let Some(speed) = report.speed.filter(|s| (0.05..5.0).contains(s) && report.recorded_secs >= MIN_SPEED_SECS) {
-            let mut settings = crate::settings::get_settings();
-            settings.add_speed(speed);
-            let _ = crate::settings::save_settings(settings);
-        }
+        keep_speed(&report);
         // 记进"已录视频"：files 和 completed 一一对应；拼完删掉的单段不记文件（拼在成品里，见 products）
         let done: std::collections::HashMap<usize, &PathBuf> =
             report.completed.iter().copied().zip(&report.files).filter(|(_, f)| !report.removed.contains(f)).collect();
@@ -405,6 +411,10 @@ pub async fn start_recording(
             player,
             hero: hero(player),
             player_name: r.players[player].name.clone(),
+            kda: Some({
+                let (k, d, a) = crate::matches::kda(&r, player);
+                [k as u32, d as u32, a as u32]
+            }),
             is_me: crate::account::me() == Some(r.players[player].account_id),
             clips: selected
                 .iter()
@@ -443,6 +453,8 @@ pub async fn start_recording(
         GAME_OPEN.store(game_open, Ordering::SeqCst);
         let finished = Finished {
             match_id,
+            compilation: false,
+            failed: Vec::new(),
             history_error,
             files: report.files,
             completed: report.completed,
@@ -456,19 +468,251 @@ pub async fn start_recording(
             game_open,
             speed: report.speed,
         };
-        *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished.clone());
-        RUNNING.store(false, Ordering::SeqCst);
-        // 主窗口显示这场比赛的录制详情；不抢前台（用户可能在用别的程序），点通知或任务栏图标就能看到。
-        // 先发给界面，再收进度窗、弹通知：2026-11-18 录完后历史记录写好了，界面却一直停在「录制中」，
-        // 不知道卡在哪一步，所以界面最要紧的这一步放最前面，前后都记进日志
-        pipeline::applog::write("录制", &format!("告诉界面录完了：比赛 {match_id}"));
-        let _ = app.emit("record-finished", finished.clone());
-        // 进度窗录完立刻收起：结果在主窗口和系统通知里（留几秒的话会浮在用户正在用的程序上，2026-11-10 用户定）
-        hide_overlay(&app);
-        notify(&app, &finished, &lang);
-        pipeline::applog::write("录制", "收起进度窗、弹完通知");
+        finish_run(&app, finished, &lang);
     });
     Ok(())
+}
+
+/// 录制期间：进度窗跟着 Dota 窗口走（游戏一启动就出现）；点了停止就告诉界面"正在停下"（恢复设置要几秒）；
+/// 拦下了用户的操作就告诉进度窗，让用户知道"点了没用、也不影响录制"。录完（`RUNNING` 变 false）就停
+fn watch(app: &AppHandle) {
+    let watcher = app.clone();
+    std::thread::spawn(move || {
+        let (mut stopping, mut blocked, mut overlay_at) = (false, 0, None);
+        while RUNNING.load(Ordering::SeqCst) {
+            if !stopping && let Some(reason) = cancel::pending() {
+                stopping = true;
+                let _ = watcher.emit("record-stopping", reason.describe());
+                hide_prompt(&watcher);
+            }
+            let now = game::input_guard::blocked();
+            if now != blocked {
+                blocked = now;
+                let _ = watcher.emit("record-blocked", now);
+            }
+            place_overlay(&watcher, &mut overlay_at);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    });
+}
+
+/// 记下这台机器的录制速度，下次估耗时用（明显不合理的不要）。
+/// 录得太少（不到 `MIN_SPEED_SECS` 秒画面）时不记：只录几秒的话，一点卡顿就让速度差很多
+fn keep_speed(report: &pipeline::Report) {
+    if let Some(speed) = report.speed.filter(|s| (0.05..5.0).contains(s) && report.recorded_secs >= MIN_SPEED_SECS) {
+        let mut settings = crate::settings::get_settings();
+        settings.add_speed(speed);
+        let _ = crate::settings::save_settings(settings);
+    }
+}
+
+/// 录制结束：记下结果、告诉界面、收起进度窗、弹通知
+fn finish_run(app: &AppHandle, finished: Finished, lang: &str) {
+    *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished.clone());
+    RUNNING.store(false, Ordering::SeqCst);
+    // 主窗口显示这场比赛的录制详情；不抢前台（用户可能在用别的程序），点通知或任务栏图标就能看到。
+    // 先发给界面，再收进度窗、弹通知：2026-11-18 录完后历史记录写好了，界面却一直停在「录制中」，
+    // 不知道卡在哪一步，所以界面最要紧的这一步放最前面，前后都记进日志
+    pipeline::applog::write("录制", &format!("告诉界面录完了：{}", if finished.compilation { "合集".to_owned() } else { format!("比赛 {}", finished.match_id) }));
+    let _ = app.emit("record-finished", finished.clone());
+    // 进度窗录完立刻收起：结果在主窗口和系统通知里（留几秒的话会浮在用户正在用的程序上，2026-11-10 用户定）
+    hide_overlay(app);
+    notify(app, &finished, lang);
+    pipeline::applog::write("录制", "收起进度窗、弹完通知");
+}
+
+/// 开始录合集（2026-12-10 起）：合集页的「开始录制」，录制结果页的「重试没录成的」（同一个，录还没录的片段）和
+/// 「用已录的合成」（`only_recorded`：不录了，只用已经录好的片段合成，没录成的不要）。
+/// 待录片段里还没录的按场次录（`pipeline::run_jobs`，片段的序号是在合集里从 1 连着数的），
+/// 都录好了就合成（`pipeline::make_compilation`），做好后记进「高光视频」、清空待录片段。
+/// 有场次没录成、停下或出错时，录好的片段留在草稿里，下次不用再录
+#[tauri::command]
+pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bool, lang: String) -> Result<(), String> {
+    use crate::compilation as cmp;
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Err(crate::uierr::key("err.alreadyRecording"));
+    }
+    cmp::RECORDING.store(true, Ordering::SeqCst);
+    *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let prepared = async {
+        let draft = cmp::load();
+        let all = || draft.groups.iter().flat_map(|g| &g.clips);
+        if all().next().is_none() || (only_recorded && !all().any(cmp::Piece::recorded)) {
+            return Err(crate::uierr::key("err.noClips"));
+        }
+        // 只用已录的合成时只算录好的
+        if all().filter(|c| !only_recorded || c.recorded()).map(cmp::Piece::duration).sum::<f32>() > cmp::MAX_SECS + 0.5 {
+            return Err(crate::uierr::key("err.compilationTooLong"));
+        }
+        let mut settings = crate::settings::get_settings();
+        if settings.camera != camera {
+            settings.camera = camera;
+            crate::settings::save_settings(settings.clone())?;
+        }
+        let ffmpeg = settings.ffmpeg.trim();
+        let ff = Ffmpeg::locate((!ffmpeg.is_empty()).then(|| std::path::Path::new(ffmpeg))).map_err(|_| crate::uierr::key("err.noFfmpeg"))?;
+        // 要录的：还没录好的片段，按场次；片段序号是合集里的序号（从 1 连着数）
+        let mut jobs = Vec::new();
+        let mut n = 0;
+        for g in &draft.groups {
+            let mut selected = Vec::new();
+            for c in &g.clips {
+                n += 1;
+                if !only_recorded && !c.recorded() {
+                    selected.push(Selected { index: n, clip: c.clip(g.player), name: g.part_name(c) });
+                }
+            }
+            if !selected.is_empty() {
+                jobs.push((crate::matches::parsed(g.match_id).await?, g.player, selected, g.match_id));
+            }
+        }
+        Ok::<_, String>((draft, settings, ff, jobs))
+    }
+    .await;
+    let (draft, settings, ff, jobs) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            RUNNING.store(false, Ordering::SeqCst);
+            cmp::RECORDING.store(false, Ordering::SeqCst);
+            pipeline::applog::write("录制", &format!("合集没能开始：{e}"));
+            return Err(e);
+        }
+    };
+
+    cancel::reset();
+    let p = settings.params();
+    let n = crate::matches::naming(&lang);
+    let out_dir = PathBuf::from(&settings.out_dir);
+    let title = if draft.name.trim().is_empty() { cmp::default_name(n.lang).to_owned() } else { draft.name.trim().to_owned() };
+    let name = cmp::file_name(&out_dir, &title, n.lang);
+    let to_record: usize = jobs.iter().map(|j| j.2.len()).sum();
+    let estimated_secs: f32 = jobs.iter().flat_map(|j| &j.2).map(|s| s.clip.estimated_seconds(&p)).sum::<f32>() + 30.0 * (jobs.len() as f32 - 1.0).max(0.0);
+    let _ = app.emit("record-started", Started { clips: to_record, estimated_secs, videos: vec![name.clone()] });
+    watch(&app);
+    std::thread::spawn(move || {
+        let host = AppHost { app: app.clone() };
+        let started = std::time::Instant::now();
+        let mut o = options(&settings, Vec::new());
+        o.out = cmp::parts_dir(&out_dir);
+        // 录好的片段要留到合成
+        o.keep_parts = true;
+        let refs: Vec<pipeline::Job> = jobs.iter().map(|(r, player, selected, _)| pipeline::Job { replay: r, player: *player, selected }).collect();
+        let report = (!refs.is_empty()).then(|| pipeline::run_jobs(&host, &refs, &ff, &o));
+        // 录好的写回草稿（按比赛、玩家、片段开始时间认）
+        if let Some(report) = &report {
+            keep_speed(report);
+            let by_index: std::collections::HashMap<usize, (u64, usize, f32)> =
+                jobs.iter().flat_map(|(_, player, selected, id)| selected.iter().map(move |s| (s.index, (*id, *player, s.clip.start())))).collect();
+            let files: Vec<(u64, usize, f32, PathBuf)> = report
+                .completed
+                .iter()
+                .zip(&report.files)
+                .filter_map(|(i, f)| by_index.get(i).map(|&(id, player, start)| (id, player, start, f.clone())))
+                .collect();
+            cmp::set_files(&files);
+        }
+        let failed: Vec<FailedMatch> = report
+            .iter()
+            .flat_map(|r| &r.failed)
+            .map(|f| FailedMatch { match_id: jobs[f.job].3, player: jobs[f.job].1, error: f.error.clone(), error_kind: f.kind })
+            .collect();
+        let mut cancelled = report.as_ref().and_then(|r| r.cancelled);
+        let mut error = report.as_ref().and_then(|r| r.error.as_ref().map(|e| (format!("{e:#}"), pipeline::fail_kind(e))));
+
+        // 合成：用到的片段按合集里的顺序（`only_recorded` 时没录好的不要）
+        let draft = cmp::load();
+        let used: Vec<(&cmp::Group, Vec<&cmp::Piece>)> =
+            draft.groups.iter().map(|g| (g, g.clips.iter().filter(|c| c.recorded()).collect::<Vec<_>>())).filter(|(_, c)| !c.is_empty()).collect();
+        let complete = draft.groups.iter().flat_map(|g| &g.clips).all(cmp::Piece::recorded);
+        let mut made = None;
+        if cancelled.is_none() && error.is_none() && failed.is_empty() && (complete || only_recorded) && !used.is_empty() {
+            let hero_name = |id: &str| n.heroes.get(id).cloned().unwrap_or_else(|| id.to_owned());
+            let asset = |p: String| app.asset_resolver().get(p).map(|x| x.bytes);
+            let mut files = Vec::new();
+            let mut tags = Vec::new();
+            for (g, pieces) in &used {
+                tags.push((
+                    files.len(),
+                    media::intro::Card {
+                        kind: String::new(),
+                        hero: hero_name(&g.hero),
+                        kda: String::new(),
+                        player: Some(g.player_name.clone()).filter(|s| !s.trim().is_empty()),
+                        render: asset(format!("img/heroes/renders/{}.webp", g.hero)),
+                    },
+                ));
+                files.extend(pieces.iter().filter_map(|c| c.file.clone()));
+            }
+            let c = pipeline::Compilation {
+                name: name.clone(),
+                title: media::intro::Title {
+                    label: match n.lang {
+                        clips::Lang::Zh => "DOTA 2 合集",
+                        clips::Lang::En => "DOTA 2 Compilation",
+                    }
+                    .into(),
+                    name: title.clone(),
+                    heroes: used.iter().map(|(g, _)| (asset(format!("img/heroes/{}.webp", g.hero)), hero_name(&g.hero))).collect(),
+                },
+                tags,
+            };
+            match pipeline::make_compilation(&host, &ff, &files, &c, settings.music().as_ref(), &out_dir) {
+                Ok(file) => {
+                    let m = cmp::Made {
+                        time: crate::matches::now(),
+                        name: title.clone(),
+                        file: file.clone(),
+                        matches: used
+                            .iter()
+                            .map(|(g, _)| cmp::MadeMatch { match_id: g.match_id, player: g.player, hero: g.hero.clone(), player_name: g.player_name.clone() })
+                            .collect(),
+                        clips: files.len(),
+                    };
+                    match cmp::add_made(m) {
+                        Ok(()) => cmp::finished(),
+                        // 记不下来就先不清空草稿：录好的片段还在，合集文件也在输出目录里
+                        Err(e) => pipeline::applog::write("录制", &format!("合集做好了，但没能记进高光视频：{e}")),
+                    }
+                    made = Some(file);
+                }
+                Err(e) => match cancel::reason() {
+                    Some(reason) => cancelled = Some(reason),
+                    None => error = Some((format!("{e:#}"), pipeline::fail_kind(&e))),
+                },
+            }
+        }
+        let draft = cmp::load();
+        let total = draft.groups.iter().map(|g| g.clips.len()).sum::<usize>();
+        let game_quit = report.as_ref().is_some_and(|r| r.game_quit);
+        let game_open = !game_quit && game::window::dota_window().is_ok() && (report.is_some() || GAME_OPEN.load(Ordering::SeqCst));
+        GAME_OPEN.store(game_open, Ordering::SeqCst);
+        let finished = Finished {
+            match_id: 0,
+            compilation: true,
+            failed,
+            history_error: None,
+            files: made.iter().cloned().collect(),
+            // 做好后草稿清空了，就当全部录完
+            completed: if made.is_some() { (1..=used.iter().map(|(_, c)| c.len()).sum()).collect() } else { (1..=total).filter(|&i| piece_at(&draft, i).is_some_and(cmp::Piece::recorded)).collect() },
+            selected: if made.is_some() { (1..=used.iter().map(|(_, c)| c.len()).sum()).collect() } else { (1..=total).collect() },
+            cancelled: cancelled.map(|c| c.describe().to_owned()),
+            error_kind: error.as_ref().and_then(|e| e.1),
+            error: error.map(|e| e.0),
+            elapsed_secs: started.elapsed().as_secs_f32(),
+            out_dir: out_dir.to_string_lossy().into_owned(),
+            game_open,
+            speed: report.as_ref().and_then(|r| r.speed),
+            products: usize::from(made.is_some()),
+        };
+        cmp::RECORDING.store(false, Ordering::SeqCst);
+        finish_run(&app, finished, &lang);
+    });
+    Ok(())
+}
+
+/// 合集里第 `i` 个片段（从 1 数）
+fn piece_at(d: &crate::compilation::Draft, i: usize) -> Option<&crate::compilation::Piece> {
+    d.groups.iter().flat_map(|g| &g.clips).nth(i.checked_sub(1)?)
 }
 
 /// 让录制用的游戏退出（导航栏的"退出"）

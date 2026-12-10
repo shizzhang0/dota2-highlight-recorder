@@ -1,4 +1,5 @@
-//! 录制流程：录一个玩家选定的高光片段，每个片段输出一个视频，可选拼成合集。
+//! 录制流程：录一个玩家选定的高光片段，每个片段输出一个视频，可选拼成集锦。
+//! 2026-12-10 起也能一次录几场比赛（合集，`run_jobs`），录好后另外合成（`make_compilation`）。
 //! 命令行（`d2hr record`）和桌面应用共用。
 //!
 //! 用控制台录（2026-11 起）：控制台命令切镜头，`startmovie` 逐帧输出画面，
@@ -255,6 +256,10 @@ pub enum Event {
     LaunchingGame { args: Vec<String> },
     /// 录像加载好了
     ReplayLoaded,
+    /// 合集（几场比赛一起录）：开始录第 `n` 场（共 `total` 场）。只录一场时不发
+    MatchStarted { n: usize, total: usize, match_id: u64 },
+    /// 合集里这一场没录成（这场录好的片段留着），接着录下一场。`fail` 同 `Retrying`
+    MatchFailed { n: usize, match_id: u64, reason: String, fail: Option<&'static str> },
     /// 镜头设好、游戏已放到最前面，开始录。`block_input` 为真时，发给 Dota 的点击和按键会被拦下；
     /// `encoder` 是用的编码器，`total_secs` 是要录的画面总长（秒）
     Recording { block_input: bool, encoder: String, total_secs: f32 },
@@ -309,6 +314,8 @@ pub struct Report {
     pub products: Vec<(usize, PathBuf)>,
     /// 成品做好后删掉的单段文件（`keep_parts` 为 false 时）
     pub removed: Vec<PathBuf>,
+    /// 合集里没录成的场次（`run_jobs`）；只录一场时出错照旧放在 `error`
+    pub failed: Vec<JobFailed>,
     /// 停下的原因；正常录完或出错是 None
     pub cancelled: Option<Reason>,
     pub error: Option<anyhow::Error>,
@@ -562,15 +569,42 @@ fn quit_and_restore(host: &dyn Host, account: Option<u32>, original: Option<(u32
     gone
 }
 
-/// 录制。调用方负责在开始前清掉上一轮的取消标记（`game::cancel::reset`），命令行另外负责接管 Ctrl+C
+/// 一场比赛里要录的：录像、录哪个玩家、哪些片段。合集一次录几场（2026-12-10 起），一场一场加载录像录
+pub struct Job<'a> {
+    pub replay: &'a Replay,
+    pub player: usize,
+    pub selected: &'a [Selected],
+}
+
+/// 合集里没录成的一场
+#[derive(Debug, Clone)]
+pub struct JobFailed {
+    /// 在 `run_jobs` 的 `jobs` 里是第几个（从 0 算）
+    pub job: usize,
+    pub error: String,
+    /// 认得出的失败种类（`fail_kind`）
+    pub kind: Option<&'static str>,
+}
+
+/// 录制一场比赛。调用方负责在开始前清掉上一轮的取消标记（`game::cancel::reset`），命令行另外负责接管 Ctrl+C
 pub fn run(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], ff: &Ffmpeg, o: &Options) -> Report {
+    run_jobs(host, &[Job { replay: r, player, selected }], ff, o)
+}
+
+/// 录几场比赛（合集，2026-12-10 起）：游戏只启动一次，一场一场加载录像、录它的片段。
+/// 某一场没录成（不是点了停止）就跳过、接着录下一场，没录成的记在 `Report::failed`，有没录成的就不做成品；
+/// 只录一场时和原来一样，出错就结束（`Report::error`）。事件里片段的序号（`ClipStarted::n`）是所有场次连着数的
+pub fn run_jobs(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options) -> Report {
     let started = Instant::now();
     let log = Logged { inner: host, last_progress: std::sync::Mutex::new(None) };
     let blocked_watch = log.watch_blocked();
-    let indices: Vec<usize> = selected.iter().map(|s| s.index).collect();
+    let what: Vec<String> = jobs
+        .iter()
+        .map(|j| format!("比赛 {}，玩家 #{}，片段 {:?}", j.replay.match_id, j.player, j.selected.iter().map(|s| s.index).collect::<Vec<_>>()))
+        .collect();
     line(&format!(
-        "开始：比赛 {}，玩家 #{player}，片段 {indices:?}，输出到 {}，分辨率 {:?}，镜头 {:?}，成品 {:?}，留单段 {}，录完退出 {}",
-        r.match_id,
+        "开始：{}，输出到 {}，分辨率 {:?}，镜头 {:?}，成品 {:?}，留单段 {}，录完退出 {}",
+        what.join("；"),
         o.out.display(),
         o.resolution,
         o.camera,
@@ -581,7 +615,7 @@ pub fn run(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], ff
     // 开始时的前台窗口（终端）：不管怎么结束，最后都切回它，用户回来能直接看到结果
     let origin = game::ui::foreground();
     let mut done = Done::default();
-    let error = run_inner(&log, r, player, selected, ff, o, &mut done).err();
+    let error = run_inner(&log, jobs, ff, o, &mut done).err();
     blocked_watch.store(true, std::sync::atomic::Ordering::SeqCst);
     if o.return_focus {
         let back = game::ui::bring_to_front(origin);
@@ -590,11 +624,12 @@ pub fn run(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], ff
     // 停下的原因要在 hold 之外读（restore 期间读不到）
     let cancelled = cancel::reason();
     line(&format!(
-        "结束：完成 {:?}，文件 {:?}，成品 {:?}，删掉的单段 {:?}，停下 {:?}，出错 {}，退出游戏 {}，录制速度 {:?}",
+        "结束：完成 {:?}，文件 {:?}，成品 {:?}，删掉的单段 {:?}，没录成的场次 {:?}，停下 {:?}，出错 {}，退出游戏 {}，录制速度 {:?}",
         done.completed,
         done.files,
         done.products,
         done.removed,
+        done.failed.iter().map(|f| (jobs[f.job].replay.match_id, &f.error)).collect::<Vec<_>>(),
         cancelled.map(|c| c.describe()),
         error.as_ref().map_or("无".into(), |e| format!("{e:#}")),
         done.game_quit,
@@ -605,6 +640,7 @@ pub fn run(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], ff
         completed: done.completed,
         products: done.products,
         removed: done.removed,
+        failed: done.failed,
         cancelled,
         error: if cancelled.is_some() { None } else { error },
         elapsed: started.elapsed(),
@@ -621,17 +657,20 @@ struct Done {
     completed: Vec<usize>,
     products: Vec<(usize, PathBuf)>,
     removed: Vec<PathBuf>,
+    failed: Vec<JobFailed>,
     game_quit: bool,
     speed: Option<f32>,
     recorded_secs: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_inner(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], ff: &Ffmpeg, o: &Options, done: &mut Done) -> Result<()> {
-    if selected.is_empty() {
+fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut Done) -> Result<()> {
+    if jobs.iter().all(|j| j.selected.is_empty()) {
         bail!("没有选定要录的片段");
     }
-    let team = Team::from_id(r.players[player].team).context("玩家阵营不是天辉也不是夜魇")?;
+    let teams = jobs
+        .iter()
+        .map(|j| Team::from_id(j.replay.players[j.player].team).context("玩家阵营不是天辉也不是夜魇"))
+        .collect::<Result<Vec<_>>>()?;
     let tmp = o.out.join("tmp");
     let diag = o.out.join("diag");
     std::fs::create_dir_all(&tmp).context(Fail::Disk)?;
@@ -671,7 +710,7 @@ fn run_inner(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], 
     let mut s = Session::new(con);
     s.remove_gsi_on_exit();
 
-    let result = record_all(host, r, player, team, selected, ff, o, &mut s, &rx, &tmp, done);
+    let result = record_all(host, jobs, &teams, ff, o, &mut s, &rx, &tmp, done);
     let restored = s.restore();
     // 下面这些收尾也不能被取消打断
     let hold = cancel::hold();
@@ -687,7 +726,8 @@ fn run_inner(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], 
         game::window::restore(w);
     }
     match (&result, &restored) {
-        (Ok(_), Ok(())) => {
+        // 合集有没录成的场次时留着排查用的日志
+        (Ok(_), Ok(())) if done.failed.is_empty() => {
             // 成功就不留排查用的截图和日志
             let _ = std::fs::remove_dir_all(&diag);
             let _ = std::fs::remove_dir(&tmp);
@@ -701,6 +741,10 @@ fn run_inner(host: &dyn Host, r: &Replay, player: usize, selected: &[Selected], 
     // 游戏已经在退出（或留着给用户），卸掉拦截输入再做成品
     drop(guard);
     let (parts, codec) = result?;
+    // 有场次没录成：成品要用的片段不全，不做
+    if !done.failed.is_empty() {
+        return Ok(());
+    }
     make_outputs(host, ff, codec, o, &parts, done).context(Fail::Encode)
 }
 
@@ -725,15 +769,17 @@ struct Rec<'a> {
     seq: u32,
     /// 游戏窗口应有的大小（带 `-w -h` 启动的）；None = 跟用户的设置一致，只等它稳定
     size: Option<(u32, u32)>,
+    /// 所有场次一共几段（`ClipStarted::total`）
+    total: usize,
+    /// 已经发过 `Event::Recording`（第一场设好画面后发一次）
+    announced: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_all(
     host: &dyn Host,
-    r: &Replay,
-    player: usize,
-    team: Team,
-    selected: &[Selected],
+    jobs: &[Job],
+    teams: &[Team],
     ff: &Ffmpeg,
     o: &Options,
     s: &mut Session,
@@ -741,63 +787,108 @@ fn record_all(
     tmp: &Path,
     done: &mut Done,
 ) -> Result<(Vec<PathBuf>, Codec)> {
-    load_replay(host, r, s, rx)?;
     let codec = ff.pick_codec();
+    let first = &jobs[0];
     let mut rec = Rec {
         host,
-        r,
+        r: first.replay,
         rx,
         ff,
         codec,
-        player,
+        player: first.player,
         camera: o.camera,
-        team,
+        team: teams[0],
         tmp,
-        // 号角前的片段也能录：最早跳到录像开头（`Replay::earliest_time`）
-        first: r.earliest_time(),
-        last: r.clock.last().map_or(f32::MAX, |c| c.game_time),
+        first: first.replay.earliest_time(),
+        last: f32::MAX,
         game_secs: 0.0,
         wall_secs: 0.0,
         seq: 0,
         size: o.resolution,
+        total: jobs.iter().map(|j| j.selected.len()).sum(),
+        announced: false,
     };
-    // 先跳到第一段附近再设镜头（刚加载完镜头是自由视角），然后把游戏放到最前面
-    let at = (selected[0].clip.start() - 5.0).max(rec.first);
-    seek(&rec, s, at)?;
-    setup_view(&rec, s)?;
-
-    // 拦截输入在游戏窗口一出现时就开了（`prepare`），这里不再另开
-    let total_secs = selected.iter().map(|s| s.clip.duration()).sum();
-    host.event(Event::Recording { block_input: o.block_input, encoder: codec.name().into(), total_secs });
-
+    let total_secs: f32 = jobs.iter().flat_map(|j| j.selected).map(|s| s.clip.duration()).sum();
     let mut outputs = Vec::new();
-    let result = (|| -> Result<()> {
-        for (n, sel) in selected.iter().enumerate() {
-            let clip = &sel.clip;
-            let name = &sel.name;
-            host.event(Event::ClipStarted { n: n + 1, total: selected.len(), index: sel.index, name: name.clone() });
-            let mut parts = Vec::new();
-            for span in &clip.spans {
-                parts.push(record_span(&mut rec, s, span.start, span.end)?);
-            }
-            let dest = o.out.join(format!("{name}.mp4"));
-            ff.concat(&parts, &dest)?;
-            for p in &parts {
-                let _ = std::fs::remove_file(p);
-            }
-            host.event(Event::ClipDone { index: sel.index, path: dest.clone(), secs: media::mp4_duration(&dest)? });
-            done.files.push(dest.clone());
-            done.completed.push(sel.index);
-            outputs.push(dest);
+    // 前面几场一共几段：这一场的片段在事件里接着数
+    let mut before = 0;
+    let mut result = Ok(());
+    for (k, job) in jobs.iter().enumerate() {
+        let first_n = before;
+        before += job.selected.len();
+        if job.selected.is_empty() {
+            continue;
         }
-        Ok(())
-    })();
+        if jobs.len() > 1 {
+            host.event(Event::MatchStarted { n: k + 1, total: jobs.len(), match_id: job.replay.match_id });
+        }
+        let Err(e) = record_job(&mut rec, s, job, teams[k], first_n, total_secs, o, done, &mut outputs) else { continue };
+        // 只录一场，或者点了停止：结束
+        if jobs.len() == 1 || cancel::requested() {
+            result = Err(e);
+            break;
+        }
+        let (reason, fail) = (format!("{e:#}"), fail_kind(&e));
+        host.event(Event::MatchFailed { n: k + 1, match_id: job.replay.match_id, reason: reason.clone(), fail });
+        done.failed.push(JobFailed { job: k, error: reason, kind: fail });
+    }
     if rec.wall_secs > 0.0 {
         done.speed = Some(rec.game_secs / rec.wall_secs);
         done.recorded_secs = rec.game_secs;
     }
     result?;
     Ok((outputs, codec))
+}
+
+/// 录一场：加载录像，跳到第一段附近设好镜头（刚加载完镜头是自由视角），把游戏放到最前面，录这一场的片段。
+/// `first_n` 是前面几场一共几段
+#[allow(clippy::too_many_arguments)]
+fn record_job<'a>(
+    rec: &mut Rec<'a>,
+    s: &mut Session,
+    job: &Job<'a>,
+    team: Team,
+    first_n: usize,
+    total_secs: f32,
+    o: &Options,
+    done: &mut Done,
+    outputs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    load_replay(rec.host, job.replay, s, rec.rx)?;
+    rec.r = job.replay;
+    rec.player = job.player;
+    rec.team = team;
+    // 号角前的片段也能录：最早跳到录像开头（`Replay::earliest_time`）
+    rec.first = job.replay.earliest_time();
+    rec.last = job.replay.clock.last().map_or(f32::MAX, |c| c.game_time);
+    let at = (job.selected[0].clip.start() - 5.0).max(rec.first);
+    seek(rec, s, at)?;
+    setup_view(rec, s)?;
+
+    // 拦截输入在游戏窗口一出现时就开了（`prepare`），这里不再另开
+    if !rec.announced {
+        rec.announced = true;
+        rec.host.event(Event::Recording { block_input: o.block_input, encoder: rec.codec.name().into(), total_secs });
+    }
+    for (i, sel) in job.selected.iter().enumerate() {
+        let clip = &sel.clip;
+        let name = &sel.name;
+        rec.host.event(Event::ClipStarted { n: first_n + i + 1, total: rec.total, index: sel.index, name: name.clone() });
+        let mut parts = Vec::new();
+        for span in &clip.spans {
+            parts.push(record_span(rec, s, span.start, span.end)?);
+        }
+        let dest = o.out.join(format!("{name}.mp4"));
+        rec.ff.concat(&parts, &dest)?;
+        for p in &parts {
+            let _ = std::fs::remove_file(p);
+        }
+        rec.host.event(Event::ClipDone { index: sel.index, path: dest.clone(), secs: media::mp4_duration(&dest)? });
+        done.files.push(dest.clone());
+        done.completed.push(sel.index);
+        outputs.push(dest);
+    }
+    Ok(())
 }
 
 /// 全部段录完后做成品（2026-11-18 起：比赛页「推荐」的集锦和单个时刻，「自定义」的自定义集锦）。
@@ -819,12 +910,14 @@ fn make_outputs(host: &dyn Host, ff: &Ffmpeg, codec: Codec, o: &Options, parts: 
             let tmp = o.out.join(format!("{}.making.mp4", out.name));
             made.push((k, tmp.clone(), o.out.join(format!("{}.mp4", out.name))));
             let layer = out.intro.as_ref().and_then(|card| intro_layer(ff, card, &files[0].0, &intro_dir));
+            let layers: Vec<media::intro::Layer> =
+                layer.iter().map(|png| media::intro::Layer { png, part: 0, hide_at: media::intro::HIDE_AT }).collect();
             let mut progress = |secs: f64, total: f64| {
                 host.event(Event::CompileProgress { n, secs: secs as f32, total: total as f32 });
                 !cancel::requested()
             };
             let music = o.music.as_ref().map(|m| m.for_output(k));
-            let used = ff.compile(codec, &files, layer.as_ref().map(|(p, h)| (p.as_path(), *h)), music.as_ref(), &tmp, &mut progress)?;
+            let used = ff.compile(codec, &files, &layers, music.as_ref(), &tmp, &mut progress)?;
             match (used, &music) {
                 (Some(t), _) => line(&format!("背景音乐：{}", t.display())),
                 (None, Some(_)) => line("背景音乐：试的几首都读不出声音，这个成品不加音乐"),
@@ -856,9 +949,87 @@ fn make_outputs(host: &dyn Host, ff: &Ffmpeg, codec: Codec, o: &Options, parts: 
 }
 
 /// 画片头图层，大小和成品第一段一样（`media::intro`）。画不出来（比如系统里没有微软雅黑）就记一行日志、这个成品不加片头，不让成品失败
-fn intro_layer(ff: &Ffmpeg, card: &media::intro::Card, first: &Path, dir: &Path) -> Option<(PathBuf, u32)> {
-    let made = media::mp4_video_size(first).and_then(|(w, h)| Ok((ff.intro_layer(card, w, h, dir)?, h)));
+fn intro_layer(ff: &Ffmpeg, card: &media::intro::Card, first: &Path, dir: &Path) -> Option<PathBuf> {
+    let made = media::mp4_video_size(first).and_then(|(w, h)| ff.intro_layer(card, w, h, dir));
     made.map_err(|e| line(&format!("片头没做成，这个成品不加片头：{e:#}"))).ok()
+}
+
+/// 合集的成品（2026-12-10 起）：几场比赛里挑的片段按顺序合成一个视频，开头一张标题卡（`media::intro::Title`），
+/// 每换一场比赛左下角出一个小标签（`media::intro::Card` 只填英雄名、玩家名、立绘）
+pub struct Compilation {
+    /// 文件名（不含扩展名）
+    pub name: String,
+    pub title: media::intro::Title,
+    /// 每场比赛从录好的第几段（`make_compilation` 的 `files` 里的位置）开始、标签上写什么
+    pub tags: Vec<(usize, media::intro::Card)>,
+}
+
+/// 把合集录好的片段（`files`，按合集里的顺序）做成一个视频，写到 `out_dir`，返回文件。不用开游戏。
+/// 片段之间溶解、首尾淡入淡出、背景音乐都和别的成品一样（`Ffmpeg::compile`）；进度和停止也一样（`Event::Compiling` 等）。
+/// 标题卡、标签做不出来就不加，不让合集失败。先写到临时名字，做好再改名
+pub fn make_compilation(host: &dyn Host, ff: &Ffmpeg, files: &[PathBuf], c: &Compilation, music: Option<&media::audio::Music>, out_dir: &Path) -> Result<PathBuf> {
+    let log = Logged { inner: host, last_progress: std::sync::Mutex::new(None) };
+    line(&format!("合成合集「{}」：{} 段，换场在第 {:?} 段，输出到 {}", c.name, files.len(), c.tags.iter().map(|t| t.0 + 1).collect::<Vec<_>>(), out_dir.display()));
+    let result = compilation_inner(&log, ff, files, c, music, out_dir);
+    match &result {
+        Ok(p) => line(&format!("合集做好了：{}", p.display())),
+        Err(e) => line(&format!("合集没做成：{e:#}")),
+    }
+    result
+}
+
+fn compilation_inner(host: &dyn Host, ff: &Ffmpeg, files: &[PathBuf], c: &Compilation, music: Option<&media::audio::Music>, out_dir: &Path) -> Result<PathBuf> {
+    let first = files.first().context("没有录好的片段")?;
+    host.event(Event::Compiling { n: 1, total: 1, name: c.name.clone() });
+    let codec = ff.pick_codec();
+    let work = out_dir.join("tmp").join("making");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).context(Fail::Disk)?;
+    let result = (|| -> Result<PathBuf> {
+        let (w, h) = media::mp4_video_size(first).context(Fail::Encode)?;
+        let title = ff
+            .title_clip(codec, &c.title, first, w, h, &work.join("title"))
+            .map_err(|e| line(&format!("标题卡没做成，合集不加标题卡：{e:#}")))
+            .ok();
+        // 有标题卡时它是第 0 段，片段往后挪一个
+        let shift = usize::from(title.is_some());
+        let mut inputs: Vec<(PathBuf, Option<(f32, f32)>)> = title.into_iter().map(|t| (t, None)).collect();
+        inputs.extend(files.iter().map(|f| (f.clone(), None)));
+        let mut pngs = Vec::new();
+        for (k, (part, card)) in c.tags.iter().enumerate() {
+            match ff.intro_layer(card, w, h, &work.join(format!("tag{k}"))) {
+                Ok(png) => pngs.push((png, part + shift)),
+                Err(e) => line(&format!("第 {} 场的标签没做成：{e:#}", k + 1)),
+            }
+        }
+        let layers: Vec<media::intro::Layer> =
+            pngs.iter().map(|(png, part)| media::intro::Layer { png, part: *part, hide_at: media::intro::TAG_HIDE_AT }).collect();
+        cancel::check()?;
+        let tmp = out_dir.join(format!("{}.making.mp4", c.name));
+        let dest = out_dir.join(format!("{}.mp4", c.name));
+        let mut progress = |secs: f64, total: f64| {
+            host.event(Event::CompileProgress { n: 1, secs: secs as f32, total: total as f32 });
+            !cancel::requested()
+        };
+        let music = music.map(|m| m.for_output(0));
+        let used = match ff.compile(codec, &inputs, &layers, music.as_ref(), &tmp, &mut progress) {
+            Ok(used) => used,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        match (used, &music) {
+            (Some(t), _) => line(&format!("背景音乐：{}", t.display())),
+            (None, Some(_)) => line("背景音乐：试的几首都读不出声音，合集不加音乐"),
+            (None, None) => {}
+        }
+        std::fs::rename(&tmp, &dest).with_context(|| format!("改名成 {} 失败", dest.display()))?;
+        host.event(Event::CompilationDone { path: dest.clone(), secs: media::mp4_duration(&dest)? });
+        Ok(dest)
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result.context(Fail::Encode)
 }
 
 /// 加载录像，等到能跳转为止。重新加载会把镜头重置成自由视角

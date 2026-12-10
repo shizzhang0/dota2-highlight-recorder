@@ -46,9 +46,19 @@ function heroImg(src, id, cls, short) {
   return img;
 }
 
-/** 英雄立绘（16:9 大图） */
-export function heroPic(id) {
-  return heroImg(`${HERO_IMG}${id}.webp`, id, "hero-pic", false);
+/** 英雄全身立绘（透明底，片头卡片上那张）：集锦封面左边用（2026-12-10）。没有图时换成的文字块由样式藏起来 */
+export function heroRender(id) {
+  return heroImg(`${HERO_IMG}renders/${id}.webp`, id, "hero-render", false);
+}
+
+/** 英雄立绘（16:9 大图）。`cls` 换样式名：合集封面上那一排用自己的（2026-12-10） */
+export function heroPic(id, cls = "hero-pic") {
+  return heroImg(`${HERO_IMG}${id}.webp`, id, cls, false);
+}
+
+/** 几个英雄斜切拼在一起（16:9，一个英雄一块，最多 5 块）：录合集的录制页上，没在录哪一场时用（2026-12-10） */
+export function heroStrips(ids) {
+  return el("div", { class: "hero-strips" }, ids.slice(0, 5).map((id) => el("span", {}, heroImg(`${HERO_IMG}${id}.webp`, id, "strip", false))));
 }
 
 /** 英雄小图标；`small` 用在时间线、缩略图下面这种挤的地方 */

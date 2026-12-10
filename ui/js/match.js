@@ -69,7 +69,7 @@ const PLAY_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="
  * 选好玩家，勾上上次录的片段（到「自定义」）或成品（到「推荐」）。镜头、拼成集锦本来就记着上次的 */
 /** `back` / `backLabel`：左上角的返回，从哪进来回哪（本地录像或已录视频） */
 export async function showMatch(view, matchId, opts) {
-  const { back, backLabel, record, player: wanted, preselect, preselectProducts } = opts;
+  const { back, backLabel, record, player: wanted, preselect, preselectProducts, compile, cmpChanged } = opts;
   // 录像不在本地了（已录视频、重新录点进来，录像已经删了）：说明情况，给「重新下载录像」，下好了再打开
   if (!(await api.hasReplay(matchId).catch(() => true))) {
     showMissing(view, matchId, { back, backLabel, reopen: () => showMatch(view, matchId, opts) });
@@ -106,6 +106,44 @@ export async function showMatch(view, matchId, opts) {
   const allBtn = el("button", { type: "button" });
   const summary = el("span", { class: "muted mono" });
   const recordBtn = el("button", { type: "button", class: "primary" }, t("match.record"));
+  // 合集（2026-12-10 起）：「自定义」里勾的片段加进合集，和别的比赛的片段一起录成一个视频。
+  // 已经在合集里的片段标金色「在合集里」（按这场、这名玩家、开始时间认）；加完底部弹一条提示，能直接去合集页
+  const cmpBtn = el("button", { type: "button", title: t("match.addToCmpHint") }, t("match.addToCmp"));
+  let inCmp = [];
+  const syncCmp = (draft) => {
+    inCmp = draft.groups.filter((g) => g.match_id === matchId).map((g) => ({ player: g.player, starts: g.clips.map((c) => c.start) }));
+  };
+  const isInCmp = (c) => inCmp.some((g) => g.player === player && g.starts.some((s) => Math.abs(s - c.start) < 0.05));
+  let toastTimer = null;
+  const toast = (...children) => {
+    clearTimeout(toastTimer);
+    view.querySelector(".cmp-toast")?.remove();
+    const box = el("div", { class: "cmp-toast", role: "status" }, ...children);
+    view.append(box);
+    toastTimer = setTimeout(() => box.remove(), 6000);
+  };
+  cmpBtn.addEventListener("click", async () => {
+    const sel = clips.filter((c) => picked.has(c.index));
+    if (!sel.length) return;
+    cmpBtn.disabled = true;
+    try {
+      const before = (await api.compilationDraft()).clips;
+      const draft = await api.compilationAdd(matchId, player, settings.rules, sel.map((c) => c.index));
+      syncCmp(draft);
+      cmpChanged?.(draft);
+      const added = draft.clips - before;
+      toast(el("span", {}, added
+        ? t("cmp.added", { hero: heroName(current().hero), n: added, matches: draft.groups.length, clips: draft.clips })
+        : t("cmp.addedNone")),
+        compile ? el("button", { type: "button", class: "link", onclick: compile }, t("cmp.goto")) : null);
+      // 加进去了就不再勾着，免得再点一次
+      picked = new Set();
+    } catch (e) {
+      toast(el("span", { class: "error" }, e.message));
+    }
+    renderClips();
+  });
+  api.compilationDraft().then((d) => { syncCmp(d); if (clips.length) renderClips(); }).catch(() => {});
   // 快速勾选：一类一个按钮，点了勾上这一类的全部片段（都勾着时再点就取消）。数量为 0 的不显示
   const chipsBox = el("div", { class: "chips" });
   // 拼成集锦：选了 2 段以上才出现，后面是按内容起的名字；记住上次的选择（开始录制时存进设置）
@@ -306,6 +344,7 @@ export async function showMatch(view, matchId, opts) {
       const est = clips.filter((c) => used.has(c.index)).reduce((a, c) => a + c.estimated_secs, 0);
       summary.textContent = n ? t("match.genSummary", { n, clips: used.size, minutes: (est / 60).toFixed(1) }) : t("match.genNone");
       compileLabel.hidden = true;
+      cmpBtn.hidden = true;
       recordBtn.textContent = n ? t(n === 1 ? "match.generateOne" : "match.generate", { n }) : t("match.generateNone");
       recordBtn.disabled = n === 0;
       return;
@@ -324,6 +363,8 @@ export async function showMatch(view, matchId, opts) {
     compileName.textContent = t("match.compileName", { hero: heroName(current().hero), name: productName("custom") });
     recordBtn.textContent = t("match.record");
     recordBtn.disabled = sel.length === 0;
+    cmpBtn.hidden = false;
+    cmpBtn.disabled = sel.length === 0;
     allBtn.hidden = clips.length === 0;
     allBtn.textContent = t(picked.size === clips.length ? "match.selectNone" : "match.selectAll");
   }
@@ -413,7 +454,8 @@ export async function showMatch(view, matchId, opts) {
           ...sceneTags(c),
           // 只有单段文件还在才标「已录」。拼进集锦的单段已经删了，在这里勾上照样要重录，不标
           // （2026-11-18 先做过「已录 · 在集锦里」，用户说不对：单段并没有保留）
-          c.recorded ? el("span", { class: "ok", title: t("match.recordedHint") }, t("match.recorded")) : null),
+          c.recorded ? el("span", { class: "ok", title: t("match.recordedHint") }, t("match.recorded")) : null,
+          isInCmp(c) ? el("span", { class: "in-cmp", title: t("match.inCmpHint") }, t("match.inCmp")) : null),
       );
     })));
     renderSummary();
@@ -538,7 +580,7 @@ export async function showMatch(view, matchId, opts) {
     el("div", { class: "segmented mode-tabs", role: "radiogroup", "aria-label": t("match.tab.label") }, modeButtons),
     recCard,
     customCard,
-    el("div", { class: "footer-dock" }, el("div", { class: "footer-bar" }, summary, el("div", { class: "spacer" }), compileLabel, camera, recordBtn)),
+    el("div", { class: "footer-dock" }, el("div", { class: "footer-bar" }, summary, el("div", { class: "spacer" }), compileLabel, camera, cmpBtn, recordBtn)),
   );
   renderPlayers();
   renderRules();

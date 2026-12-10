@@ -564,7 +564,7 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .vid-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
 .vid { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
 .vid:hover { border-color: var(--line-hover); }
-.vid .th { position: relative; aspect-ratio: 16 / 9; background: var(--panel-2); cursor: pointer; }
+.vid .th { position: relative; aspect-ratio: 16 / 9; background: var(--panel-2); cursor: pointer; container-type: inline-size; }
 .vid .th img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .vid .th .play { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; background: rgba(0, 0, 0, .35); transition: opacity .15s; }
 .vid:hover .th .play { opacity: 1; }
@@ -583,7 +583,28 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .vid .th .corner-mode .mode.turbo { background: rgba(30, 26, 46, .92); }
 .vid .th .corner-mode .mode.all-pick { background: rgba(20, 31, 43, .92); }
 .vid .th .corner-mode .mode.pro { background: rgba(42, 20, 31, .92); }
-.vid .th .gone { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
+.vid .th .gone { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; background: rgba(11, 12, 14, .72); }
+/* 集锦封面（2026-12-10 用户选的方案 B）：画面压暗做底，左边立绘，右边内容、英雄名、战绩，字跟着卡片宽缩放（cqw）。
+   isolation：里面的 z-index 只在封面里排，不盖住上面的播放按钮和角标 */
+.vid .th .cover { position: absolute; inset: 0; overflow: hidden; background: #0b0c0e; isolation: isolate; }
+.vid .th .cover .bg { filter: brightness(.55) saturate(.9) blur(1.5px); transform: scale(1.04); }
+.vid .th .cover::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgba(0, 0, 0, .75), rgba(0, 0, 0, .35) 55%, rgba(0, 0, 0, 0)); }
+.vid .th .cover .hero-render { position: absolute; left: -2%; bottom: -3%; width: auto; height: 100%; object-fit: contain; z-index: 1; }
+.vid .th .cover .hero-render.hero-fallback { display: none; }
+.vid .th .cover .tx { position: absolute; left: 47%; right: 4%; top: 50%; transform: translateY(-50%); z-index: 1; text-shadow: 1px 1px 0 rgba(0, 0, 0, .55); }
+.vid .th .cover .k { color: #f0c35a; font-weight: 700; font-size: 3.7cqw; letter-spacing: .12em; }
+.vid .th .cover .k:lang(en) { letter-spacing: .04em; }
+.vid .th .cover .h { color: #fff; font-weight: 700; font-size: 7.6cqw; line-height: 1.2; overflow-wrap: anywhere; }
+.vid .th .cover .kda { color: #e6e8ec; font: 500 4cqw var(--num); margin-top: .15em; }
+/* 合集封面（2026-12-10 方案 B）：排版照片头标题卡，居中；底图更暗，不要左边的渐变 */
+.vid .th .cover.cmp .bg { filter: brightness(.42) saturate(.85) blur(2.5px); transform: scale(1.06); }
+.vid .th .cover.cmp::after { display: none; }
+.vid .th .cover.cmp .tx { inset: 0; transform: none; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.vid .th .cover.cmp .h { font-size: 10cqw; line-height: 1.25; max-width: 90%; text-align: center; text-wrap: balance; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.vid .th .cover.cmp .h.long { font-size: 7cqw; }
+.vid .th .cover.cmp .row { display: flex; gap: 2cqw; margin-top: 4cqw; max-width: 90cqw; }
+.vid .th .cover.cmp .row .p { flex: none; width: min(24cqw, calc((88cqw - (var(--n) - 1) * 2cqw) / var(--n))); height: auto; aspect-ratio: 16 / 9; object-fit: cover; border: 1px solid rgba(255, 255, 255, .28); box-shadow: 0 2px 8px rgba(0, 0, 0, .5); }
+.vid .th .cover.cmp .row .p.hero-fallback { display: grid; place-items: center; background: var(--panel-2); color: var(--text); font-size: 2.6cqw; text-shadow: none; overflow: hidden; }
 /* 缩略图下面：头像跨两行，右边 2×2 四角对齐（2026-12-01 用户选的 ⑥）：英雄名 | 比赛 ID / 玩家名 | 文件夹、删除。
    整块点了去比赛页，悬停时整块铺浅底，鼠标在文件夹、删除上时不铺 */
 .vid .info { display: grid; grid-template-columns: 38px minmax(0, 1fr) auto; grid-template-rows: auto auto; column-gap: 10px; row-gap: 1px; align-items: center; margin: 4px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
@@ -634,3 +655,67 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .warn.calm { background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); }
 details.rec-log summary { cursor: pointer; color: var(--muted); }
 details.rec-log .log { margin-top: 10px; }
+
+/* 合集（2026-12-10 起）：导航上的片段数、合集页（待录片段按场次分组）、比赛页「在合集里」和加完的提示 */
+.nav .cmp-n { display: inline-block; margin-left: 6px; min-width: 16px; padding: 0 5px; border-radius: 99px; background: var(--accent); color: #fff; font: 600 10.5px/16px var(--num); text-align: center; vertical-align: 1px; }
+.nav .cmp-n[hidden] { display: none; }
+.cmp-group + .cmp-group { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.cmp-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.cmp-head .hero-icon { width: 34px; height: 34px; border-radius: 5px; }
+.cmp-head .who { display: grid; line-height: 1.25; cursor: pointer; border-radius: 4px; }
+.cmp-head .who:hover b { text-decoration: underline; }
+.cmp-head .who:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cmp-head .who b { font: 600 15px var(--num); }
+.cmp-head .who b small { margin-left: 8px; font: 400 13px var(--num); color: var(--muted); }
+.cmp-head .meta { display: flex; align-items: center; gap: 8px; color: var(--muted); font: 13px var(--num); }
+.cmp-head .ord { color: var(--muted); font: 600 13px var(--num); min-width: 3.2em; }
+.cmp-head .gone { color: var(--tag-text); font-size: 13px; }
+.icon-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--muted); font-size: 13px; }
+.icon-btn:hover:not(:disabled) { color: var(--text); border-color: var(--line-hover); }
+.icon-btn:disabled { opacity: .35; }
+.cmp-clips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px; }
+.cmp-clip { display: grid; grid-template-columns: 22px 132px auto minmax(0, 1fr) 22px; align-items: center; gap: 12px; padding: 8px 10px 8px 12px; border-radius: 6px; background: var(--panel-2); border: 1px solid transparent; }
+.cmp-clip:hover { border-color: var(--line); }
+.cmp-clip .no { font: 600 13px var(--num); color: var(--muted); text-align: right; }
+.cmp-clip .t { font: 600 15px var(--num); white-space: nowrap; }
+.cmp-clip .t small { color: var(--muted); font-weight: 400; font-size: 12.5px; margin-left: 6px; }
+.cmp-clip .end { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px 8px; white-space: nowrap; font-size: 12.5px; }
+.cmp-clip .x { width: 22px; height: 22px; padding: 0; border: 0; background: none; color: var(--muted); font-size: 15px; line-height: 1; }
+.cmp-clip .x:hover:not(:disabled) { color: var(--danger); background: none; }
+.cmp-clip .x:disabled { visibility: hidden; }
+.cmp-name { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.cmp-name input { width: 150px; }
+.footer-bar .over { color: var(--danger); }
+.footer-bar .need { color: var(--tag-text); }
+.in-cmp { color: #f0c35a; }
+.cmp-toast { position: fixed; left: 50%; bottom: 92px; transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 14px; padding: 10px 14px 10px 16px; border-radius: 8px; background: var(--panel-2); box-shadow: 0 6px 24px rgba(0, 0, 0, .45), inset 0 0 0 1px var(--line-hover); font-size: 13.5px; white-space: nowrap; }
+/* 高光视频：最上面一组「合集」，下面「集锦」（单场的视频，有合集时才分组） */
+.vgroup { margin: 18px 0 10px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.page-head + .vgroup { margin-top: 0; }
+.vid .cinfo { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; column-gap: 10px; align-items: center; margin: 4px; padding: 6px 8px; }
+.vid .cinfo .t { min-width: 0; font: 600 15px var(--num); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vid .cinfo .d { justify-self: end; color: var(--muted); font: 13px var(--num); }
+.vid .cinfo .heroes { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--muted); font-size: 13px; }
+.vid .cinfo .acts { justify-self: end; margin-right: -4px; }
+/* 录合集时「全部片段」按场次分组，右边是这场的状态 */
+.rgroup + .rgroup { margin-top: 14px; }
+.rgroup-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 14px; }
+.rgroup-head .ord { color: var(--muted); font: 600 13px var(--num); }
+.rgroup-head b { font: 600 14px var(--num); }
+.rgroup-head .pn { color: var(--muted); font-size: 13px; }
+.rgroup-head .mid { color: var(--muted); font: 13px var(--num); }
+.rgroup-head .gst { margin-left: auto; font-size: 12.5px; color: var(--muted); }
+.rgroup-head .gst.done { color: var(--radiant); }
+.rgroup-head .gst.cur { color: var(--accent); }
+.rgroup-head .gst.fail { color: var(--danger); }
+.rgroup.failed .rec-step { opacity: .55; }
+.rec-step .tr small { margin-right: 6px; color: var(--muted); font-weight: 400; }
+.stepper .s.attn { color: var(--tag-text); font-weight: 600; }
+.stepper .s.attn .n { border-color: rgba(240, 160, 143, .6); color: var(--tag-text); }
+.rec-now .choice { display: flex; gap: 10px; margin-top: 12px; }
+/* 录合集时没在录哪一场：几个英雄斜切拼在一起（2026-12-10 用户选的 A），一块一个英雄，中间斜的缝 */
+.hero-strips { display: flex; aspect-ratio: 16 / 9; border-radius: 6px; overflow: hidden; background: #0b0c0e; }
+.hero-strips > span { flex: 1; min-width: 0; overflow: hidden; transform: skewX(-12deg); margin: 0 -8px; border-left: 3px solid var(--panel); }
+.hero-strips > span:first-child { border-left: 0; margin-left: -18px; }
+.hero-strips > span:last-child { margin-right: -18px; }
+.hero-strips .strip { display: grid; place-items: center; height: 100%; width: calc(100% + 34px); margin-left: -17px; object-fit: cover; transform: skewX(12deg); }
