@@ -10,11 +10,13 @@
   <nav class="nav">
     <button type="button" data-nav="home" data-t="nav.matches"></button>
     <button type="button" data-nav="videos" data-t="nav.videos"></button>
-    <!-- 合集（2026-12-10 起）：待录片段，右边红色小数字是片段数，没有片段时不显示 -->
-    <button type="button" data-nav="compile"><span data-t="nav.compile"></span><span class="cmp-n" hidden></span></button>
     <button type="button" data-nav="settings" data-t="nav.settings"></button>
   </nav>
   <div class="spacer" data-tauri-drag-region></div>
+  <!-- 待录合集（2026-12-11 起，用户定）：合集里有片段、又没在录它时出现，点了去合集页。原来导航上有一项「合集」带片段数，
+       录合集时和「录制中」是同一份内容的两个入口；现在开始录合集它就让位给「录制中」。不写片段数（用户定）。
+       起初叫「待录制」，页面标题叫「合集」，同一个地方两个名字，统一成「待录合集」（入口、页面标题、返回都是） -->
+  <button type="button" class="pending-badge" id="pending-badge" hidden data-t="nav.toRecord" data-t-title="nav.toRecordHint"></button>
   <!-- 录制中 / 生成中 / 正在停止：放在下载图标左边（2026-12-03 用户要的，原来在右边） -->
   <button type="button" class="recording-badge" id="recording-badge" hidden data-t="nav.recording"></button>
   <!-- 下载列表（2026-12-02 起）：一直显示，只有图标（用户：写着「下载」放在导航栏怪怪的），

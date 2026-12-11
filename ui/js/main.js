@@ -1,4 +1,4 @@
-// 入口：读设置和语言，顶部固定导航（比赛录像、高光视频、合集、设置），在各页之间切换。交互见 docs/app-interaction.md
+// 入口：读设置和语言，顶部固定导航（比赛录像、高光视频、设置；右边是「待录合集」「录制中」），在各页之间切换。交互见 docs/app-interaction.md
 import { applyStatic, loadLang, resolve, t } from "./i18n.js";
 import { loadSettings, settings } from "./state.js";
 import { setHeroNames } from "./format.js";
@@ -34,9 +34,9 @@ const view = document.getElementById("view");
 const confirmDialog = document.getElementById("confirm");
 const navButtons = [...document.querySelectorAll("[data-nav]")];
 const badge = document.getElementById("recording-badge");
+const pendingBadge = document.getElementById("pending-badge");
 const gameStatus = document.getElementById("game-status");
 const quitBtn = document.getElementById("quit-game");
-const cmpCount = document.querySelector("[data-nav=compile] .cmp-n");
 
 /** 当前页：home / match {id, from?（"videos" = 从已录视频进来，"compile" = 从合集页进来）, player?, preselect?, preselectProducts?} /
  * videos / compile / settings / recording */
@@ -46,26 +46,32 @@ const nav = {
   home: () => go({ name: "home" }),
   openMatch: (id, extra = {}) => go({ name: "match", id, ...extra }),
   videos: () => go({ name: "videos" }),
-  compile: () => go({ name: "compile" }),
+  // 正在录合集时合集页只能看、内容和进度页一样，直接去进度页（2026-12-11 用户定，原来是一页全灰的合集页加一句「查看进度」）
+  compile: () => go({ name: recordingMatch() === 0 ? "recording" : "compile" }),
   settings: () => go({ name: "settings" }),
   record,
-  cmpChanged: setCmpCount,
+  cmpChanged: setPending,
 };
 
-/** 导航「合集」上的数字：待录片段有几段，没有就不显示 */
-function setCmpCount(draft) {
-  cmpCount.hidden = !draft?.clips;
-  cmpCount.textContent = String(draft?.clips ?? 0);
+/** 合集里有几个待录片段（做好合集后清空）。右上角的「待录合集」跟着它 */
+let pendingClips = 0;
+function setPending(draft) {
+  pendingClips = draft?.clips ?? 0;
+  syncPending();
 }
-const refreshCmpCount = () => api.compilationDraft().then(setCmpCount).catch(() => {});
+/** 「待录合集」：合集里有片段、又没在录它时显示。录的就是它时只留「录制中」，同一个合集不出现两个入口；
+ * 录单场时两个并排（合集还能接着加片段、改顺序）。停下、出错、有场次没录成后片段还在，它就回来，
+ * 所以原来的「待处理」不要了（那个只记在页面里，重启或录了别的就没了） */
+function syncPending() {
+  pendingBadge.hidden = !pendingClips || recordingMatch() === 0;
+}
+const refreshPending = () => api.compilationDraft().then(setPending).catch(() => {});
 
 function render() {
-  for (const b of navButtons) {
-    const page = b.dataset.nav;
-    // 比赛页算在它是从哪进来的那一项下面
-    const at = current.name === "match" ? (current.from === "videos" || current.from === "compile" ? current.from : "home") : current.name;
-    b.classList.toggle("active", page === at);
-  }
+  // 比赛页算在它是从哪进来的那一项下面；合集页和从合集进的比赛页算在「待录合集」下面
+  const at = current.name === "match" ? (current.from === "videos" || current.from === "compile" ? current.from : "home") : current.name;
+  for (const b of navButtons) b.classList.toggle("active", b.dataset.nav === at);
+  pendingBadge.classList.toggle("active", at === "compile");
   badge.classList.toggle("active", current.name === "recording");
   // 内容区自己滚（导航栏不动），换页时回到顶上
   view.scrollTop = 0;
@@ -75,7 +81,7 @@ function render() {
       onRetry: retry,
       cmp: { back: nav.compile, retry: () => recordCompilation({}), useRecorded: () => recordCompilation({ onlyRecorded: true }) },
     });
-    case "compile": return showCompile(view, { ...nav, dialog: confirmDialog, recordCompilation, recordingPage: () => go({ name: "recording" }) });
+    case "compile": return showCompile(view, { ...nav, dialog: confirmDialog, recordCompilation });
     case "settings": return showSettings(view, { onSaved: settingsSaved });
     case "match": {
       const from = current.from;
@@ -194,22 +200,21 @@ async function recordCompilation({ camera = settings.camera, onlyRecorded = fals
     onlyRecorded,
     onFinished: (f) => {
       setRecording(false);
-      // 有场次没录成：导航上留一个「待处理」，点了回到录制结果页选重试还是用已录的合成
-      if (!f.error && !f.cancelled && f.failed?.length) {
-        badge.hidden = false;
-        badge.textContent = t("nav.pending");
-      }
-      refreshCmpCount();
+      // 做好了待录片段清空；停下、出错、有场次没录成时片段还在，「待录合集」回来（合集页上能重录没录的、用已录的合成）
+      refreshPending();
       if (current.name === "videos" || current.name === "compile") render();
       pollGame();
     },
     onFailed: (message) => {
       setRecording(false);
+      syncPending();
       if (current.name !== "recording") return;
       current = { name: "compile" };
       showRecordingFailed(view, message, render);
     },
   });
+  // 录的就是合集：「待录合集」让位给「录制中」
+  syncPending();
   current = { name: "recording" };
   render();
   await started;
@@ -246,6 +251,7 @@ async function start() {
   await applyLanguage();
   mountDownloads(document.getElementById("dl-btn"), nav);
   badge.addEventListener("click", () => go({ name: "recording" }));
+  pendingBadge.addEventListener("click", () => nav.compile());
   // 没有系统标题栏，最小化、最大化、关闭自己做；关闭走的还是系统的关闭流程（录制中会先当作点了停止，见 src-tauri/src/main.rs）
   const win = window.__TAURI__.window.getCurrentWindow();
   document.getElementById("win-min").addEventListener("click", () => win.minimize());
@@ -258,12 +264,11 @@ async function start() {
     b.addEventListener("click", () => {
       if (b.dataset.nav === "settings") nav.settings();
       else if (b.dataset.nav === "videos") nav.videos();
-      else if (b.dataset.nav === "compile") nav.compile();
       else nav.home();
     });
   }
   render();
-  refreshCmpCount();
+  refreshPending();
   pollGame();
   setInterval(pollGame, 3000);
   // 启动时查一次更新：有新版在导航的"设置"上亮一个点，更新按钮在设置页的「关于」里
