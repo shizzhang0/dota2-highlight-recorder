@@ -52,6 +52,8 @@ def fetch(url):
 
 
 def main():
+    # 控制台不一定是 UTF-8（Git Bash 下是 cp1252），最后打印中文汇总会崩（2026-12-11）
+    sys.stdout.reconfigure(encoding="utf-8")
     redo = "--all" in sys.argv[1:]
     exe = ffmpeg()
     ids = hero_ids()
