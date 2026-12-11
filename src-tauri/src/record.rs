@@ -252,6 +252,20 @@ struct ProductMeta {
     end: Option<f32>,
 }
 
+/// 安装包里的英雄图（`ui/img/heroes` 下的 WebP），没有为 None。
+/// 找不到文件时 Tauri 不报没有，而是退回首页 `index.html`（单页应用的做法），所以要看拿到的是不是 WebP。
+/// 2026-12-11 新英雄贝格至友（bex）发版前没有图，原来把 index.html 当立绘交给 ffmpeg，画不出来，整个片头都没了；
+/// 现在当没有图：片头照做，只是不带立绘（合集标题卡那一格只写英雄名）
+fn bundled_webp(app: &AppHandle, path: String) -> Option<Vec<u8>> {
+    let bytes = app.asset_resolver().get(path)?.bytes;
+    is_webp(&bytes).then_some(bytes)
+}
+
+/// WebP 文件头：`RIFF` + 4 字节长度 + `WEBP`
+fn is_webp(b: &[u8]) -> bool {
+    b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP"
+}
+
 /// 片头卡片上除了视频类型以外的内容（`media::intro`，2026-11-24 定）：英雄显示名、战绩、安装包里的立绘、
 /// 录的这名玩家的名字。2026-11-24 用户改定：录自己和录别人一样，都显示玩家名、都不带头像
 /// （原来只在录自己时放名字和头像）。画面里也显示玩家名（2026-11-25 起不开匿名模式）
@@ -264,7 +278,7 @@ fn intro_card(app: &AppHandle, r: &replay::Replay, player: usize, n: &clips::Nam
         hero: n.heroes.get(id).cloned().unwrap_or_else(|| id.to_owned()),
         kda: format!("{k} / {d} / {a}"),
         player: Some(p.name.clone()).filter(|s| !s.trim().is_empty()),
-        render: app.asset_resolver().get(format!("img/heroes/renders/{id}.webp")).map(|x| x.bytes),
+        render: bundled_webp(app, format!("img/heroes/renders/{id}.webp")),
     }
 }
 
@@ -627,7 +641,7 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
         let mut made = None;
         if cancelled.is_none() && error.is_none() && failed.is_empty() && (complete || only_recorded) && !used.is_empty() {
             let hero_name = |id: &str| n.heroes.get(id).cloned().unwrap_or_else(|| id.to_owned());
-            let asset = |p: String| app.asset_resolver().get(p).map(|x| x.bytes);
+            let asset = |p: String| bundled_webp(&app, p);
             let mut files = Vec::new();
             let mut tags = Vec::new();
             for (g, pieces) in &used {
@@ -752,4 +766,19 @@ pub fn is_recording() -> bool {
 #[tauri::command]
 pub fn record_result() -> Option<Finished> {
     LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_webp;
+
+    #[test]
+    fn only_webp_counts() {
+        let hero = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/img/heroes/renders/sven.webp")).unwrap();
+        assert!(is_webp(&hero));
+        // 找不到图时 Tauri 退回的首页
+        let page = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/index.html")).unwrap();
+        assert!(!is_webp(&page));
+        assert!(!is_webp(b"RIFF"));
+    }
 }
