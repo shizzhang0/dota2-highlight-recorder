@@ -676,10 +676,7 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
                         time: crate::matches::now(),
                         name: title.clone(),
                         file: file.clone(),
-                        matches: used
-                            .iter()
-                            .map(|(g, _)| cmp::MadeMatch { match_id: g.match_id, player: g.player, hero: g.hero.clone(), player_name: g.player_name.clone() })
-                            .collect(),
+                        matches: used.iter().map(|(g, pieces)| cmp::MadeMatch::new(g, pieces)).collect(),
                         clips: files.len(),
                     };
                     match cmp::add_made(m) {

@@ -9,6 +9,7 @@ import { showMatch } from "./match.js";
 import { confirmBusy, confirmStart, recordingMatch, showRecording, showRecordingFailed, startCompilation, startRecording } from "./record.js";
 import { showCompile } from "./compile.js";
 import { showVideos } from "./videos.js";
+import { showMade } from "./made.js";
 import { leaveSettings, showSettings } from "./settings.js";
 import { checkUpdate, onUpdate } from "./update.js";
 
@@ -38,14 +39,16 @@ const pendingBadge = document.getElementById("pending-badge");
 const gameStatus = document.getElementById("game-status");
 const quitBtn = document.getElementById("quit-game");
 
-/** 当前页：home / match {id, from?（"videos" = 从已录视频进来，"compile" = 从合集页进来）, player?, preselect?, preselectProducts?} /
- * videos / compile / settings / recording */
+/** 当前页：home / match {id, from?（"videos" = 从已录视频进来，"compile" = 从待录合集页进来，"made" = 从做好的合集的页面进来，
+ * 这时 made 是那个合集的文件）, player?, preselect?, preselectProducts?} /
+ * videos / made {path}（做好的一个合集，从高光视频的合集卡片进来）/ compile / settings / recording */
 let current = { name: "home" };
 
 const nav = {
   home: () => go({ name: "home" }),
   openMatch: (id, extra = {}) => go({ name: "match", id, ...extra }),
   videos: () => go({ name: "videos" }),
+  openMade: (path) => go({ name: "made", path }),
   // 正在录合集时合集页只能看、内容和进度页一样，直接去进度页（2026-12-11 用户定，原来是一页全灰的合集页加一句「查看进度」）
   compile: () => go({ name: recordingMatch() === 0 ? "recording" : "compile" }),
   settings: () => go({ name: "settings" }),
@@ -68,8 +71,12 @@ function syncPending() {
 const refreshPending = () => api.compilationDraft().then(setPending).catch(() => {});
 
 function render() {
-  // 比赛页算在它是从哪进来的那一项下面；合集页和从合集进的比赛页算在「待录合集」下面
-  const at = current.name === "match" ? (current.from === "videos" || current.from === "compile" ? current.from : "home") : current.name;
+  // 比赛页算在它是从哪进来的那一项下面；待录合集页和从它进的比赛页算在「待录合集」下面；
+  // 做好的合集的页面和从它进的比赛页算在「高光视频」下面
+  const at = current.name === "made" ? "videos"
+    : current.name !== "match" ? current.name
+    : current.from === "videos" || current.from === "made" ? "videos"
+    : current.from === "compile" ? "compile" : "home";
   for (const b of navButtons) b.classList.toggle("active", b.dataset.nav === at);
   pendingBadge.classList.toggle("active", at === "compile");
   badge.classList.toggle("active", current.name === "recording");
@@ -82,16 +89,17 @@ function render() {
       cmp: { back: nav.compile, retry: () => recordCompilation({}), useRecorded: () => recordCompilation({ onlyRecorded: true }) },
     });
     case "compile": return showCompile(view, { ...nav, dialog: confirmDialog, recordCompilation });
+    case "made": return showMade(view, current.path, { ...nav, dialog: confirmDialog });
     case "settings": return showSettings(view, { onSaved: settingsSaved });
     case "match": {
-      const from = current.from;
+      const { from, made } = current;
       return showMatch(view, current.id, {
         ...nav,
         player: current.player,
         preselect: current.preselect,
         preselectProducts: current.preselectProducts,
-        back: from === "videos" ? nav.videos : from === "compile" ? nav.compile : nav.home,
-        backLabel: t(from === "videos" ? "nav.backVideos" : from === "compile" ? "rec.cmp.backCmp" : "nav.backMatches"),
+        back: from === "videos" ? nav.videos : from === "compile" ? nav.compile : from === "made" ? () => nav.openMade(made) : nav.home,
+        backLabel: t(from === "videos" ? "nav.backVideos" : from === "compile" ? "rec.cmp.backCmp" : from === "made" ? "made.back" : "nav.backMatches"),
       });
     }
     case "videos": return showVideos(view, { ...nav, dialog: confirmDialog });

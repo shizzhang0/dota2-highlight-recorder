@@ -471,6 +471,11 @@
   "videos.cmpTag": "合集",
   "videos.cmpLabel": "DOTA 2 合集",
   "videos.cmpMatches": "{n} 场比赛",
+  "made.back": "← 合集",
+  "made.summary": "{date} 制作，{matches} 场比赛，{n} 个片段",
+  "made.matches": "用到的比赛",
+  "made.matchesHint": "按合集里的顺序。点一场去比赛页",
+  "made.openMatch": "去比赛页",
   "rec.vst.choose": "等你选",
   "rec.cmp.gameQuit": "游戏已经退出，可以正常使用电脑了。"
 }

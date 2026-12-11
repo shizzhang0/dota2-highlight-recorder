@@ -1,5 +1,5 @@
 // 高光视频：录好的视频（Rust 侧 history.rs 按比赛汇总的录制记录）。每个视频一张卡片，所有视频一整片网格（2026-11-25 起），
-// 点缩略图在应用里播放，点英雄那一行去比赛页。
+// 点缩略图在应用里播放，点英雄那一行去比赛页；合集卡片点下面那一块去合集页（made.js）。
 // 只放录好的视频（2026-11-20 用户定）：没录成的不记、也不提示「接着录」，要再录在录制结果页点「重新录」，或者去比赛页勾
 import * as api from "./api.js";
 import { t } from "./i18n.js";
@@ -194,10 +194,9 @@ function compilationCover(c, img) {
       el("div", { class: "row", style: `--n:${Math.max(c.matches.length, 1)}` }, c.matches.map((m) => heroPic(m.hero, "p")))));
 }
 
-/** 一个合集一张卡片（2026-12-10 起，在最上面一组「合集」里）：缩略图是封面（`compilationCover`），右下时长，点了播放；
- *  下面两行和单场卡片一样：左上合集名、右上做好的日期；
- *  左下用到的英雄小图标（不写几场，2026-12-10 用户定），右下「在文件夹中显示」和删除 */
-function compilationCard(c, nav) {
+/** 合集的缩略图：封面（`compilationCover`），右下时长，点了播放；文件不在了写「文件不存在」。
+ *  高光视频的合集卡片和合集页（made.js）顶上用的是同一个，要放在 `.vid` 里（样式都挂在它下面） */
+export function compilationThumb(c) {
   const img = el("img", { alt: "" });
   const th = el("div", { class: "th", title: c.path },
     compilationCover(c, img),
@@ -207,17 +206,36 @@ function compilationCard(c, nav) {
     loadThumb(img, c.path, CMP_BG_AT);
     th.addEventListener("click", () => play(c.path, [el("span", { class: "hk-hero" }, c.name), el("span", { class: "hk-kind" }, t("videos.cmpTag"))]));
   }
-  const remove = async () => {
-    if (!(await askDelete(nav.dialog, t("videos.deleteOne.title"), t("videos.deleteOne.what", { name: c.name })))) return;
-    try {
-      await api.deleteCompilation(c.path);
-      nav.videos();
-    } catch (e) {
-      alert(e.message);
-    }
-  };
+  return th;
+}
+
+/** 删一个合集：先问一句，文件移到回收站、记录里去掉，然后回高光视频。卡片上的垃圾桶和合集页的「删除」都用它 */
+export async function removeCompilation(c, nav) {
+  if (!(await askDelete(nav.dialog, t("videos.deleteOne.title"), t("videos.deleteOne.what", { name: c.name })))) return;
+  try {
+    await api.deleteCompilation(c.path);
+    nav.videos();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+/** 一个合集一张卡片（2026-12-10 起，在最上面一组「合集」里）：缩略图是封面（`compilationThumb`），右下时长，点了播放；
+ *  下面两行和单场卡片一样：左上合集名、右上做好的日期；
+ *  左下用到的英雄小图标（不写几场，2026-12-10 用户定），右下「在文件夹中显示」和删除。
+ *  下面这一块点了去合集页（made.js，2026-12-12 起）：集锦卡片点了去比赛页，合集有好几场，去不了某一场，
+ *  原来这一块点了没反应。试过的方案：点英雄图标去那一场（同一个英雄打了好几场时图标一样，分不清）、
+ *  弹出比赛列表（用户：弹出不好，补一个页面） */
+function compilationCard(c, nav) {
+  const th = compilationThumb(c);
+  const remove = () => removeCompilation(c, nav);
+  const open = () => nav.openMade(c.path);
   return el("div", { class: "vid" }, th,
-    el("div", { class: "cinfo" },
+    el("div", {
+      class: "cinfo", role: "link", tabindex: 0,
+      onclick: (e) => { if (!e.target.closest(".acts")) open(); },
+      onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); open(); } },
+    },
       el("span", { class: "t", title: c.name }, c.name),
       el("span", { class: "d" }, date(c.time).split(" ")[0]),
       el("span", { class: "heroes" }, c.matches.map((m) => heroIcon(m.hero, true))),
