@@ -1,10 +1,10 @@
 //! 合集（2026-12-10 起）：从几场比赛里挑片段，按顺序合成一个视频。
 //!
 //! - 待录片段（草稿）存在 `%APPDATA%\dota2-highlight-recorder\compilation.json`，关掉应用也还在。
-//!   比赛页「自定义」里勾片段点「加入合集」；导航的「合集」页上排场次顺序、移出、改名、开始录制。
-//!   片段存下加入时的起止（`spans`），之后改了片段规则也照样录这一段；
+//!   比赛页「自定义」里勾片段点「加入合集」；合集页（入口是右上角的「待录合集」，2026-12-11 前是导航上的「合集」）上
+//!   排场次顺序、移出、改名、开始录制。片段存下加入时的起止（`spans`），之后改了片段规则也照样录这一段；
 //! - 录好的片段放在输出目录的 `tmp\compilation` 里，合集做好前一直留着：某场没录成时可以只重录它，
-//!   也可以先用录好的合成（录制结果页的两个按钮）。做好后删掉这些片段、清空草稿；
+//!   也可以先用录好的合成（录制结果页和合集页上都有这两个按钮）。做好后删掉这些片段、清空草稿；
 //! - 做好的合集记在 `compilations.json`，在「高光视频」最上面一组「合集」里（2026-12-10 用户定：和单场视频分开放，
 //!   合集页只管挑片段和录）。
 //!
@@ -216,8 +216,6 @@ pub struct DraftView {
     estimated_secs: f32,
     /// 已经录好几段
     recorded: usize,
-    /// 正在录这个合集
-    recording: bool,
 }
 
 #[derive(Serialize)]
@@ -301,12 +299,11 @@ fn view(d: &Draft) -> DraftView {
         secs: all().map(Piece::duration).sum(),
         estimated_secs: est + MATCH_OVERHEAD * (todo_matches as f32 - 1.0).max(0.0),
         recorded: all().filter(|c| c.recorded()).count(),
-        recording: RECORDING.load(Ordering::SeqCst),
         groups,
     }
 }
 
-/// 合集页、比赛页（标「在合集里」）、导航上的数字用
+/// 合集页、比赛页（标「在合集里」）、右上角的「待录合集」用
 #[tauri::command(async)]
 pub fn compilation_draft() -> DraftView {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());

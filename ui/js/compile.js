@@ -1,6 +1,8 @@
 // 合集页（2026-12-10 起）：从几场比赛里挑的片段（待录片段，Rust 侧 compilation.rs），一场一组：
 // 换场次顺序、移出片段或整场、改名、选镜头、开始录制。片段在比赛页「自定义」里勾了点「加入合集」加进来。
-// 做好的合集不在这里，在「高光视频」最上面一组「合集」（2026-12-10 用户定：分开放，这页只管挑片段和录）
+// 做好的合集不在这里，在「高光视频」最上面一组「合集」（2026-12-10 用户定：分开放，这页只管挑片段和录）。
+// 入口是右上角的「待录合集」（2026-12-11 起，原来是导航上的「合集」）；正在录这个合集时进不来，直接去进度页（main.js 的 nav.compile），
+// 所以这里不用管「正在录」：原来整页锁住、写一句「合集正在录制，录完才能修改」，和进度页是同一份内容
 import * as api from "./api.js";
 import { t } from "./i18n.js";
 import { clock, date, el, heroIcon, heroName, length, modeTag, sceneTags, span } from "./format.js";
@@ -10,7 +12,7 @@ import * as downloads from "./downloads.js";
 /** 合集最长多少秒（片段加起来，2026-12-02 用户定 5 分钟；Rust 侧 compilation::MAX_SECS） */
 const MAX_SECS = 300;
 
-/** 合集页。`nav`：openMatch、recordingPage（去录制页）、cmpChanged(草稿)（导航上的数字）、recordCompilation({ camera })、dialog */
+/** 合集页。`nav`：openMatch、cmpChanged(草稿)（右上角的「待录合集」）、recordCompilation({ camera, onlyRecorded })、dialog */
 export async function showCompile(view, nav) {
   view.replaceChildren(el("div", { class: "loading" }, "…"));
   let draft;
@@ -41,7 +43,7 @@ export async function showCompile(view, nav) {
     if (root.isConnected) render();
   }
 
-  /** 改草稿：等 Rust 改完，按它返回的草稿重画，导航上的数字跟着变 */
+  /** 改草稿：等 Rust 改完，按它返回的草稿重画，右上角的「待录合集」跟着变 */
   async function change(call) {
     try {
       draft = await call();
@@ -59,9 +61,6 @@ export async function showCompile(view, nav) {
       root.replaceChildren(head, el("div", { class: "card" }, el("p", { class: "muted", style: "margin:0" }, t("cmp.empty"))));
       return;
     }
-    // 正在录这个合集：只能看，不能改（录好的片段要写回去）
-    const busy = draft.recording;
-    const lock = busy ? true : null;
     let no = 0;
     const group = (g, i) => {
       const loading = downloads.all().some((x) => x.id === String(g.match_id) && (x.state === "queued" || x.state === "running"));
@@ -88,16 +87,16 @@ export async function showCompile(view, nav) {
             modeTag(g.game_mode, g.lobby_type, g.league),
             el("span", {}, String(g.match_id)),
             g.start_time ? el("span", {}, date(g.start_time).split(" ")[0]) : null),
-          el("button", { type: "button", class: "icon-btn", title: t("cmp.up"), "aria-label": t("cmp.up"), disabled: lock ?? (i === 0 || null), onclick: () => change(() => api.compilationMove(g.match_id, g.player, -1)) }, "↑"),
-          el("button", { type: "button", class: "icon-btn", title: t("cmp.down"), "aria-label": t("cmp.down"), disabled: lock ?? (i === draft.groups.length - 1 || null), onclick: () => change(() => api.compilationMove(g.match_id, g.player, 1)) }, "↓"),
-          el("button", { type: "button", class: "icon-btn", title: t("cmp.removeMatch"), "aria-label": t("cmp.removeMatch"), disabled: lock, onclick: () => change(() => api.compilationRemove(g.match_id, g.player)) }, "✕")),
+          el("button", { type: "button", class: "icon-btn", title: t("cmp.up"), "aria-label": t("cmp.up"), disabled: i === 0 || null, onclick: () => change(() => api.compilationMove(g.match_id, g.player, -1)) }, "↑"),
+          el("button", { type: "button", class: "icon-btn", title: t("cmp.down"), "aria-label": t("cmp.down"), disabled: i === draft.groups.length - 1 || null, onclick: () => change(() => api.compilationMove(g.match_id, g.player, 1)) }, "↓"),
+          el("button", { type: "button", class: "icon-btn", title: t("cmp.removeMatch"), "aria-label": t("cmp.removeMatch"), onclick: () => change(() => api.compilationRemove(g.match_id, g.player)) }, "✕")),
         // 片段序号在整个合集里连着数，和录制页一样
         el("div", { class: "cmp-clips" }, g.clips.map((c) => el("div", { class: "cmp-clip" },
           el("span", { class: "no" }, String(++no)),
           el("span", { class: "t" }, span(c.start, c.end), el("small", {}, length(c.duration))),
           el("span", { class: "hero-icons" }, c.victims.length ? c.victims.map((v) => heroIcon(v)) : el("span", { class: "muted" }, t("scene.roshan"))),
           el("span", { class: "end" }, ...sceneTags(c), c.recorded ? el("span", { class: "ok", title: t("cmp.recordedHint") }, t("cmp.recorded")) : null),
-          el("button", { type: "button", class: "x", title: t("cmp.removeClip"), "aria-label": t("cmp.removeClip"), disabled: lock, onclick: () => change(() => api.compilationRemove(g.match_id, g.player, c.start)) }, "×")))));
+          el("button", { type: "button", class: "x", title: t("cmp.removeClip"), "aria-label": t("cmp.removeClip"), onclick: () => change(() => api.compilationRemove(g.match_id, g.player, c.start)) }, "×")))));
     };
 
     const cameraButtons = cameras.map((v) => el("button", {
@@ -105,7 +104,7 @@ export async function showCompile(view, nav) {
       title: t(`match.camera.${v}.hint`),
       onclick: () => { cameraValue = v; render(); },
     }, t(`match.camera.${v}`)));
-    const nameInput = el("input", { type: "text", maxlength: 40, placeholder: t("cmp.defaultName"), value: draft.name, disabled: lock });
+    const nameInput = el("input", { type: "text", maxlength: 40, placeholder: t("cmp.defaultName"), value: draft.name });
     nameInput.addEventListener("change", () => change(() => api.compilationRename(nameInput.value)));
 
     // 底部：几场、几段、成片多长、约多久录完。超过 5 分钟红字、不能录；要录的场次录像不在本地也不能录，先下载
@@ -120,27 +119,36 @@ export async function showCompile(view, nav) {
           ? t("cmp.summaryDone", { matches: draft.groups.length, n: draft.clips, len: clock(draft.secs) })
           : t("cmp.summary", { matches: draft.groups.length, n: draft.clips, len: clock(draft.secs), minutes: Math.max(1, Math.round(draft.estimated_secs / 60)) }));
     const start = el("button", {
-      type: "button", class: "primary", disabled: busy || over || missing > 0 || null,
+      type: "button", class: "primary", disabled: over || missing > 0 || null,
       onclick: () => {
         settings.camera = cameraValue;
         nav.recordCompilation({ camera: cameraValue });
       },
     }, t(allRecorded ? "cmp.make" : "cmp.record"));
+    // 录了一部分（停下、出错、有场次没录成之后）：也可以不录了，只用录好的合成。和录制结果页上那个按钮是同一个
+    // （2026-12-11 起这里也有：原来只在结果页和导航的「待处理」里，离开结果页、重启或录了别的就点不到了）。
+    // 不用启动游戏，录像不在本地、整个合集超过 5 分钟也不碍事，只看录好的那些有多长
+    const recordedGroups = draft.groups.filter((g) => g.clips.some((c) => c.recorded)).length;
+    const recordedSecs = draft.groups.flatMap((g) => g.clips).filter((c) => c.recorded).reduce((a, c) => a + c.duration, 0);
+    const useRecorded = draft.recorded && !allRecorded ? el("button", {
+      type: "button", title: t("cmp.useRecordedHint"), disabled: recordedSecs > MAX_SECS + 0.5 || null,
+      onclick: () => nav.recordCompilation({ onlyRecorded: true }),
+    }, t("rec.cmp.useRecorded", { n: recordedGroups })) : null;
 
     root.replaceChildren(
       head,
-      busy ? el("p", { class: "warn calm" }, t("cmp.busy"), " ", el("button", { type: "button", class: "link", onclick: nav.recordingPage }, t("cmp.busyView"))) : "",
       el("div", { class: "card" },
         el("div", { class: "clips-head" }, el("h2", {}, t("cmp.draft")),
           el("span", { class: "muted", style: "font-size:13px" }, t("cmp.draftHint")),
           el("span", { class: "spacer" }),
-          el("button", { type: "button", disabled: lock, onclick: clear }, t("cmp.clear"))),
+          el("button", { type: "button", onclick: clear }, t("cmp.clear"))),
         draft.groups.map(group)),
       el("div", { class: "footer-dock" }, el("div", { class: "footer-bar" },
         summary,
         el("div", { class: "spacer" }),
         el("label", { class: "cmp-name" }, t("cmp.name"), nameInput),
         el("div", { class: "segmented", role: "radiogroup", "aria-label": t("match.camera") }, cameraButtons),
+        useRecorded,
         start)),
     );
   }
