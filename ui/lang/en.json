@@ -471,6 +471,11 @@
   "videos.cmpTag": "Compilation",
   "videos.cmpLabel": "DOTA 2 Compilation",
   "videos.cmpMatches": "{n} {n:match|matches}",
+  "made.back": "← Compilation",
+  "made.summary": "Made {date}, {matches} {matches:match|matches}, {n} {n:clip|clips}",
+  "made.matches": "Matches used",
+  "made.matchesHint": "In the order they appear. Click a match to open it",
+  "made.openMatch": "Open the match",
   "rec.vst.choose": "Your call",
   "rec.cmp.gameQuit": "The game has quit. You can use your computer as usual."
 }

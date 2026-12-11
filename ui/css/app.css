@@ -695,11 +695,32 @@ details.rec-log .log { margin-top: 10px; }
 /* 高光视频：最上面一组「合集」，下面「集锦」（单场的视频，有合集时才分组） */
 .vgroup { margin: 18px 0 10px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .page-head + .vgroup { margin-top: 0; }
-.vid .cinfo { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; column-gap: 10px; align-items: center; margin: 4px; padding: 6px 8px; }
+/* 合集卡片下面这一块点了去合集页（2026-12-12），悬停和集锦卡片的 .info 一样铺浅底 */
+.vid .cinfo { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; column-gap: 10px; align-items: center; margin: 4px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.vid .cinfo:hover:not(:has(.acts:hover)) { background: var(--hover); }
+.vid .cinfo:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .vid .cinfo .t { min-width: 0; font: 600 15px var(--num); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .vid .cinfo .d { justify-self: end; color: var(--muted); font: 13px var(--num); }
 .vid .cinfo .heroes { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--muted); font-size: 13px; }
 .vid .cinfo .acts { justify-self: end; margin-right: -4px; }
+/* 合集页（做好的一个合集，made.js）：上面封面 + 名字、日期、两个按钮；下面「用到的比赛」借待录合集页的 .cmp-group */
+.made-top { display: flex; align-items: center; gap: 22px; margin-bottom: 18px; }
+.made-top .vid { flex: none; width: 320px; }
+.made-info { min-width: 0; display: grid; gap: 8px; }
+.made-info h1 { margin: 0; display: flex; align-items: center; gap: 12px; font: 600 24px var(--num); }
+.made-info h1 .n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.made-tag { flex: none; font: 600 13px/20px "Microsoft YaHei UI", "Segoe UI", sans-serif; padding: 0 8px; border-radius: 3px; color: #f0c35a; box-shadow: inset 0 0 0 1px rgba(240, 195, 90, .45); }
+.made-info .muted { font: 13px var(--num); }
+.made-acts { display: flex; gap: 8px; margin-top: 6px; }
+/* 一场的第一行整行能点（去比赛页）：悬停铺浅底，右边一个 › */
+.made-head { margin: -6px -8px 2px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.made-head:hover { background: var(--hover); }
+.made-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.made-head .who:hover b { text-decoration: none; }
+.made-head .chev { color: var(--muted); font-size: 18px; line-height: 1; }
+.made-head:hover .chev { color: var(--text); }
+.cmp-group:has(.made-head) > .cmp-clips { margin-top: 8px; }
+.cmp-clip.ro { grid-template-columns: 22px 132px auto minmax(0, 1fr); }
 /* 录合集时「全部片段」按场次分组，右边是这场的状态 */
 .rgroup + .rgroup { margin-top: 14px; }
 .rgroup-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 14px; }

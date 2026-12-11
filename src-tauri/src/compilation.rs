@@ -6,7 +6,8 @@
 //! - 录好的片段放在输出目录的 `tmp\compilation` 里，合集做好前一直留着：某场没录成时可以只重录它，
 //!   也可以先用录好的合成（录制结果页和合集页上都有这两个按钮）。做好后删掉这些片段、清空草稿；
 //! - 做好的合集记在 `compilations.json`，在「高光视频」最上面一组「合集」里（2026-12-10 用户定：和单场视频分开放，
-//!   合集页只管挑片段和录）。
+//!   合集页只管挑片段和录）。卡片下面那一块点了去这个合集的页面（`ui/js/made.js`，2026-12-12 起），
+//!   那里按比赛列出用到的片段、能去每一场的比赛页，所以每场的模式和片段也记下（`MadeMatch`）。
 //!
 //! 录制本身在 `record::start_compilation`。
 
@@ -244,8 +245,25 @@ struct PieceView {
     low_hp: bool,
     teamwork: bool,
     aegis_steal: bool,
-    /// 已经录好（重试、换顺序都不用再录）
+    /// 已经录好（重试、换顺序都不用再录）。做好的合集里没有意义（片段文件已经删了）
     recorded: bool,
+}
+
+impl From<&Piece> for PieceView {
+    fn from(c: &Piece) -> Self {
+        Self {
+            start: c.start(),
+            end: c.end(),
+            duration: c.duration(),
+            kind: c.kind.clone(),
+            victims: c.victims.clone(),
+            multi_kill: c.multi_kill,
+            low_hp: c.low_hp,
+            teamwork: c.teamwork,
+            aegis_steal: c.aegis_steal,
+            recorded: c.recorded(),
+        }
+    }
 }
 
 fn view(d: &Draft) -> DraftView {
@@ -257,22 +275,7 @@ fn view(d: &Draft) -> DraftView {
         .groups
         .iter()
         .map(|g| {
-            let clips: Vec<PieceView> = g
-                .clips
-                .iter()
-                .map(|c| PieceView {
-                    start: c.start(),
-                    end: c.end(),
-                    duration: c.duration(),
-                    kind: c.kind.clone(),
-                    victims: c.victims.clone(),
-                    multi_kill: c.multi_kill,
-                    low_hp: c.low_hp,
-                    teamwork: c.teamwork,
-                    aegis_steal: c.aegis_steal,
-                    recorded: c.recorded(),
-                })
-                .collect();
+            let clips: Vec<PieceView> = g.clips.iter().map(PieceView::from).collect();
             let todo: f32 = g.clips.iter().filter(|c| !c.recorded()).map(|c| c.clip(g.player).estimated_seconds(&p)).sum();
             if todo > 0.0 {
                 todo_matches += 1;
@@ -450,12 +453,39 @@ pub struct Made {
     pub clips: usize,
 }
 
+/// 做好的合集里的一场比赛（一名玩家）。模式和片段 2026-12-12 起记下（合集页要列出来）；
+/// 之前做的合集没有，合集页上那一场只有英雄、玩家名和比赛 ID
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MadeMatch {
     pub match_id: u64,
     pub player: usize,
     pub hero: String,
     pub player_name: String,
+    #[serde(default)]
+    pub game_mode: Option<i32>,
+    #[serde(default)]
+    pub lobby_type: Option<u32>,
+    #[serde(default)]
+    pub league: Option<replay::League>,
+    /// 这场用到的片段，按时间排。`file` 不留：片段文件合成后就删了
+    #[serde(default)]
+    pub clips: Vec<Piece>,
+}
+
+impl MadeMatch {
+    /// `pieces`：这场进了合集的片段（「用已录的合成」时没录的不在里面）
+    pub fn new(g: &Group, pieces: &[&Piece]) -> Self {
+        Self {
+            match_id: g.match_id,
+            player: g.player,
+            hero: g.hero.clone(),
+            player_name: g.player_name.clone(),
+            game_mode: g.game_mode,
+            lobby_type: g.lobby_type,
+            league: g.league.clone(),
+            clips: pieces.iter().map(|&p| Piece { file: None, ..p.clone() }).collect(),
+        }
+    }
 }
 
 fn load_made() -> Vec<Made> {
@@ -470,7 +500,7 @@ pub fn add_made(m: Made) -> Result<(), String> {
     write_json("compilations.json", &all)
 }
 
-/// 给「高光视频」的一个合集
+/// 给「高光视频」和合集页的一个合集
 #[derive(Serialize)]
 pub struct MadeView {
     time: u64,
@@ -479,17 +509,33 @@ pub struct MadeView {
     exists: bool,
     /// 视频时长（秒）；文件不在或读不出为 None
     secs: Option<f64>,
-    matches: Vec<MadeMatch>,
+    matches: Vec<MadeMatchView>,
     clips: usize,
 }
 
-/// 做好的合集，最近的在前（「高光视频」最上面一组）
+#[derive(Serialize)]
+struct MadeMatchView {
+    match_id: u64,
+    player: usize,
+    hero: String,
+    player_name: String,
+    game_mode: Option<i32>,
+    lobby_type: Option<u32>,
+    league: Option<replay::League>,
+    /// 录像还在本地
+    replay: bool,
+    /// 2026-12-12 前做的合集为空
+    clips: Vec<PieceView>,
+}
+
+/// 做好的合集，最近的在前（「高光视频」最上面一组；合集页按文件路径从里面找自己那一个）
 #[tauri::command(async)]
 pub fn compilations() -> Vec<MadeView> {
     let all = {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         load_made()
     };
+    let replays = game::launch::replays_dir().ok();
     let mut out: Vec<MadeView> = all
         .into_iter()
         .map(|m| {
@@ -500,7 +546,21 @@ pub fn compilations() -> Vec<MadeView> {
                 secs: exists.then(|| media::mp4_duration(&m.file).ok()).flatten(),
                 exists,
                 path: m.file,
-                matches: m.matches,
+                matches: m
+                    .matches
+                    .into_iter()
+                    .map(|g| MadeMatchView {
+                        replay: replays.as_ref().is_some_and(|dir| dir.join(format!("{}.dem", g.match_id)).is_file()),
+                        clips: g.clips.iter().map(PieceView::from).collect(),
+                        match_id: g.match_id,
+                        player: g.player,
+                        hero: g.hero,
+                        player_name: g.player_name,
+                        game_mode: g.game_mode,
+                        lobby_type: g.lobby_type,
+                        league: g.league,
+                    })
+                    .collect(),
                 clips: m.clips,
             }
         })
@@ -565,5 +625,36 @@ mod tests {
         };
         assert_eq!(g.part_name(&piece(723.46)), "9_2_7235");
         assert_eq!(g.part_name(&piece(-12.0)), "9_2_-120");
+    }
+
+    /// 2026-12-12 前做的合集只记了比赛、玩家、英雄：照样读得出来，模式和片段是空的
+    #[test]
+    fn made_before_clips_were_kept_still_loads() {
+        let old = r#"[{"time":1,"name":"高光合集","file":"C:\\v\\a.mp4","clips":3,
+            "matches":[{"match_id":9,"player":2,"hero":"sven","player_name":"x"}]}]"#;
+        let all: Vec<Made> = serde_json::from_str(old).unwrap();
+        let m = &all[0].matches[0];
+        assert_eq!((m.match_id, m.player, m.game_mode, m.clips.len()), (9, 2, None, 0));
+    }
+
+    /// 记进做好的合集：只留进了合集的片段，片段文件的路径不留（合成后就删了）
+    #[test]
+    fn made_match_keeps_used_pieces_without_files() {
+        let mut g = Group {
+            match_id: 9,
+            player: 2,
+            hero: "sven".into(),
+            player_name: "x".into(),
+            game_mode: Some(22),
+            lobby_type: Some(7),
+            league: None,
+            start_time: None,
+            clips: vec![piece(100.0), piece(200.0)],
+        };
+        g.clips[1].file = Some(PathBuf::from("part.mp4"));
+        let m = MadeMatch::new(&g, &[&g.clips[1]]);
+        assert_eq!((m.game_mode, m.lobby_type, m.clips.len()), (Some(22), Some(7), 1));
+        assert_eq!(m.clips[0].start(), 200.0);
+        assert!(m.clips[0].file.is_none());
     }
 }
