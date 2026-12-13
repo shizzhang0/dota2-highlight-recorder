@@ -5,7 +5,8 @@ pub mod download;
 mod local;
 
 pub use local::{
-    FinalState, LOBBY_RANKED, LOBBY_UNRANKED, LocalReplay, Score as FinalScore, Summary, awards, final_state, list, peek, scoreboard,
+    FinalState, LOBBY_RANKED, LOBBY_UNRANKED, LocalReplay, MODE_CUSTOM, MODE_EVENT, Score as FinalScore, Summary, awards, final_state,
+    list, peek, scoreboard,
 };
 
 use std::collections::HashMap;

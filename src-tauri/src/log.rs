@@ -7,11 +7,17 @@ const UI_KINDS: [&str; 2] = ["播放", "界面"];
 /// 一行最多这么多字，免得一个异常对象把日志撑大
 const MAX_CHARS: usize = 2000;
 
-/// 应用启动时调：日志写到 `%APPDATA%\dota2-highlight-recorder\logs`，记一行启动
-pub fn init() {
+/// 进程一开始就调：日志写到 `%APPDATA%\dota2-highlight-recorder\logs`。这里只定下写到哪，不记东西。
+/// 原来和「启动」那一行一起放在 `setup` 里，而窗口比 `setup` 先建好：页面头几个命令已经在跑了日志还没准备好，
+/// 那一瞬间记的全丢（2026-12-13 实测：页面 50.276 就调了命令，「启动」记在 50.3；首页读列表时记的「读不到终场计分板」没写进去）
+pub fn open() {
     if let Some(dir) = crate::settings::logs_dir() {
         pipeline::applog::init(dir);
     }
+}
+
+/// 记一行启动。插件都起来后（`setup` 里）才调，见 main.rs
+pub fn started() {
     pipeline::applog::write("应用", &format!("启动 v{}", env!("CARGO_PKG_VERSION")));
 }
 

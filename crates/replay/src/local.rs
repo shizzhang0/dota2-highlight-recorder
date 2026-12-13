@@ -39,6 +39,20 @@ pub struct Summary {
     pub league: Option<League>,
 }
 
+/// 游戏模式：自定义游戏（游廊），规则、英雄都可能不是 Dota 本来的
+pub const MODE_CUSTOM: i32 = 15;
+/// 游戏模式：活动模式，每次活动的玩法不一样。2026-12-13 本地两场（9135259214、9140472661）都是 4 名玩家同在天辉一边
+pub const MODE_EVENT: i32 = 19;
+
+impl Summary {
+    /// 是不是常规比赛：10 名玩家，而且不是活动模式、自定义游戏。只看文件信息，不用解析。
+    /// 不是的做不了高光（片段规则是按 5 对 5 的击杀、助攻定的），解析库也不一定读得了。
+    /// 首页列表、比赛页都先看这个，不是就不去读（2026-12-13 用户定：先按这些字段判断，[`guard`] 接住崩溃只是兜底）
+    pub fn regular(&self) -> bool {
+        self.players.len() == 10 && !matches!(self.game_mode, MODE_CUSTOM | MODE_EVENT)
+    }
+}
+
 /// 列出目录里的 `<比赛ID>.dem`，最新修改的在前。目录不存在时返回空列表
 pub fn list(dir: impl AsRef<Path>) -> Result<Vec<LocalReplay>> {
     let dir = dir.as_ref();
@@ -60,9 +74,24 @@ pub fn list(dir: impl AsRef<Path>) -> Result<Vec<LocalReplay>> {
     Ok(out)
 }
 
-/// 只读录像的文件信息：比赛 ID、10 名玩家和英雄、时长
+/// 解析库遇到读不了的录像，有时不是返回错误，而是直接崩（panic）：2026-12-13 活动模式（游戏模式 19，4 名玩家）的录像
+/// 9135259214，读实体时 `source2-demo` 0.5.10 数组越界（一次更新的字段数超过它固定的 8192 格）。
+/// 这里接住，当成这场读不了；不接的话首页读列表的命令直接没了回音，整页一直停在加载（用户报的）。
+/// 这只是兜底：认得出来的（[`Summary::regular`] 为否）调用的地方先挡掉，根本不来读
+fn guard<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+        Ok(r) => r,
+        Err(_) => bail!("解析库读这场录像时出错：{}", path.display()),
+    }
+}
+
+/// 只读录像的文件信息：比赛 ID、玩家和英雄（常规比赛 10 名，活动模式等不一定）、时长
 pub fn peek(path: impl AsRef<Path>) -> Result<Summary> {
     let path = path.as_ref();
+    guard(path, || peek_file(path))
+}
+
+fn peek_file(path: &Path) -> Result<Summary> {
     let file = File::open(path).with_context(|| format!("打不开录像 {}", path.display()))?;
     let parser = Parser::from_reader(BufReader::new(file)).with_context(|| format!("读不了录像 {}", path.display()))?;
     let info = parser.replay_info();
@@ -126,9 +155,14 @@ pub fn scoreboard(path: impl AsRef<Path>) -> Result<Vec<Score>> {
 }
 
 /// 终场计分板和比赛类型。直接跳到录像最后读，不逐 tick 跑整场，
-/// 比 [`crate::parse`] 快得多（首页列表要给每场显示 K/D/A 和是不是天梯），一场约 0.1 秒
+/// 比 [`crate::parse`] 快得多（首页列表要给每场显示 K/D/A 和是不是天梯），一场约 0.1 秒。
+/// 解析库读不了的录像（活动模式等，见 [`guard`]）返回错误
 pub fn final_state(path: impl AsRef<Path>) -> Result<FinalState> {
     let path = path.as_ref();
+    guard(path, || final_state_of(path))
+}
+
+fn final_state_of(path: &Path) -> Result<FinalState> {
     let file = File::open(path).with_context(|| format!("打不开录像 {}", path.display()))?;
     let mut parser = Parser::from_reader(BufReader::new(file)).with_context(|| format!("读不了录像 {}", path.display()))?;
     let players = parser
@@ -176,6 +210,10 @@ pub fn final_state(path: impl AsRef<Path>) -> Result<FinalState> {
 /// 录像里没有（太老或比赛没正常结束）返回空表
 pub fn awards(path: impl AsRef<Path>) -> Result<Vec<usize>> {
     let path = path.as_ref();
+    guard(path, || awards_of(path))
+}
+
+fn awards_of(path: &Path) -> Result<Vec<usize>> {
     let file = File::open(path).with_context(|| format!("打不开录像 {}", path.display()))?;
     let mut parser = Parser::from_reader(BufReader::new(file)).with_context(|| format!("读不了录像 {}", path.display()))?;
     // 玩家序号 → 位置号：同一方按出现的先后数
@@ -270,3 +308,50 @@ fn varint_field(b: &[u8], num: u64) -> Option<u64> {
     each(b).find(|&(n, kind, _, _)| n == num && kind == 0).map(|(_, _, v, _)| v)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_turns_a_parser_panic_into_an_error() {
+        let path = Path::new("9135259214.dem");
+        // 和解析库里那次一样的数组越界；下标过一道 black_box，编译器才不会在编译时就看出来
+        let crashed: Result<u32> = guard(path, || {
+            let fields = [0u8; 4];
+            Ok(u32::from(fields[std::hint::black_box(fields.len())]))
+        });
+        let message = crashed.unwrap_err().to_string();
+        assert!(message.contains("9135259214.dem"), "{message}");
+        assert_eq!(guard(path, || Ok(7)).unwrap(), 7);
+        assert!(guard::<u32>(path, || bail!("读不了")).is_err());
+    }
+
+    fn summary(game_mode: i32, players: usize) -> Summary {
+        let player = |i| Player { player_id: i, name: String::new(), account_id: 0, team: 2, hero: String::new() };
+        Summary {
+            match_id: 1,
+            players: (0..players).map(player).collect(),
+            game_mode,
+            playback_time: 0.0,
+            end_time: 0,
+            winner: 2,
+            league: None,
+        }
+    }
+
+    #[test]
+    fn regular_needs_ten_players_and_a_normal_mode() {
+        // 全英雄选择、加速模式、队长模式
+        for mode in [22, 23, 2] {
+            assert!(summary(mode, 10).regular(), "mode {mode}");
+        }
+        // 2026-12-13 的活动模式录像：4 名玩家
+        assert!(!summary(MODE_EVENT, 4).regular());
+        // 活动模式、自定义游戏就算凑满 10 人也不算
+        assert!(!summary(MODE_EVENT, 10).regular());
+        assert!(!summary(MODE_CUSTOM, 10).regular());
+        // 1v1 中路单挑：模式认不认得都看人数
+        assert!(!summary(21, 2).regular());
+    }
+}
