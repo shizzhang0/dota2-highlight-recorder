@@ -17,6 +17,7 @@ mod video;
 use tauri::Manager;
 
 fn main() {
+    log::open();
     tauri::Builder::default()
         // 第二次打开时，把已有的窗口提到前面，不再开第二个
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -29,9 +30,9 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         // 一键更新（只对安装版生效，见 updater.rs）
         .plugin(tauri_plugin_updater::Builder::new().build())
-        // 应用日志（log.rs）：插件都起来后才记，第二次打开的那个进程在单实例插件里就退出了，不会多记一次启动
+        // 应用日志（log.rs）的「启动」：插件都起来后才记，第二次打开的那个进程在单实例插件里就退出了，不会多记一次启动
         .setup(|app| {
-            log::init();
+            log::started();
             log::watch_main_thread(app.handle().clone());
             Ok(())
         })

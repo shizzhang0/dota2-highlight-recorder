@@ -67,13 +67,28 @@ pub struct ReplayRow {
 
 /// 终场计分板和比赛类型按（比赛 ID, 录像修改时间）缓存：一场约 0.1 秒，首页每次刷新不用重读
 static SCORES: Mutex<Vec<((u64, u64), replay::FinalState)>> = Mutex::new(Vec::new());
+/// 终场计分板读不到、日志里已经记过的录像（比赛 ID, 录像修改时间）。
+/// 只是兜底：认得出来不是常规比赛的（活动模式等）列表先挡掉、不来读（`list_replays`），
+/// 这里记的是看着像常规比赛、解析库却读不了的，列表里这场只是没有战绩、比分，其他照常（2026-12-13）
+static UNREADABLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 fn final_state(path: &std::path::Path, match_id: u64, modified: u64) -> Option<replay::FinalState> {
     let key = (match_id, modified);
     if let Some((_, s)) = SCORES.lock().unwrap().iter().find(|(k, _)| *k == key) {
         return Some(s.clone());
     }
-    let s = replay::final_state(path).ok()?;
+    let s = match replay::final_state(path) {
+        Ok(s) => s,
+        Err(e) => {
+            // 读不到的不进缓存，下次刷新再试（一场十几毫秒）；日志里同一个文件只记一次
+            let mut seen = UNREADABLE.lock().unwrap();
+            if !seen.contains(&key) {
+                seen.push(key);
+                crate::log::app(&format!("录像 {match_id} 读不到终场计分板：{e:#}"));
+            }
+            return None;
+        }
+    };
     let mut cache = SCORES.lock().unwrap();
     cache.retain(|((id, _), _)| *id != match_id);
     cache.push((key, s.clone()));
@@ -154,8 +169,11 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                     row.start_time = (s.end_time > 0).then(|| (s.end_time as u64).saturating_sub(s.playback_time as u64));
                     let mine = me.and_then(|id| s.players.iter().find(|p| p.account_id == id));
                     // 计分板每场都读（一场约 0.1 秒，有缓存）：我在的场次要我的战绩，全英雄选择要分天梯和普通匹配（2026-12-07），
-                    // 我不在的场次要两队人头比（2026-12-08）
-                    let fin = final_state(&f.path, f.match_id, modified);
+                    // 我不在的场次要两队人头比（2026-12-08）。
+                    // 不是常规比赛的（活动模式、自定义游戏、不是 10 名玩家）不读计分板和评选，列表里只放文件信息里有的：
+                    // 解析库读活动模式的录像会崩，先按模式和人数挡掉，不靠接住崩溃（2026-12-13 用户定，接住只是兜底）
+                    let regular = s.regular();
+                    let fin = regular.then(|| final_state(&f.path, f.match_id, modified)).flatten();
                     // 时长用比赛的游戏时间：原来是录像时长，多了选人和赛后，职业比赛差得多（2026-12-08，GL 对 ICxI 显示 53 分钟，实际 25 分半）
                     row.duration = fin.as_ref().and_then(|b| b.duration).or(row.duration);
                     row.lobby_type = fin.as_ref().and_then(|b| b.lobby_type);
@@ -170,7 +188,8 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                         row.my_hero = Some(hero(&p.hero));
                         row.my_won = Some(p.team == s.winner);
                         row.my_score = fin.as_ref().and_then(|b| b.scores.get(p.player_id).copied());
-                        row.my_award = awards(&f.path, f.match_id, modified).and_then(|a| match a.iter().position(|&i| i == p.player_id)? {
+                        let voted = regular.then(|| awards(&f.path, f.match_id, modified)).flatten();
+                        row.my_award = voted.and_then(|a| match a.iter().position(|&i| i == p.player_id)? {
                             0 => Some("mvp"),
                             _ => Some("honorable"),
                         });
@@ -302,6 +321,12 @@ pub(crate) async fn parsed(match_id: u64) -> Result<Arc<Replay>, String> {
     let path = replays_dir()?.join(format!("{match_id}.dem"));
     if !path.is_file() {
         return Err(crate::uierr::with("err.noReplay", serde_json::json!({ "id": match_id })));
+    }
+    // 不是常规比赛的（活动模式、自定义游戏、不是 10 名玩家，`replay::Summary::regular`）做不了高光，不去解析：
+    // 先看文件信息，早点说清楚。2026-12-13 活动模式的录像 9135259214（4 名玩家）解析库读到一半直接崩，
+    // 比赛页原来只有一句「解析录像时程序出错」
+    if replay::peek(&path).is_ok_and(|s| !s.regular()) {
+        return Err(crate::uierr::key("err.notStandard"));
     }
     let handle = std::thread::Builder::new()
         .stack_size(64 << 20)
