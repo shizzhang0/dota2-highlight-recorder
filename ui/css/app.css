@@ -99,8 +99,11 @@ input[type="number"] { width: 90px; }
 .setting-control select { min-width: 200px; }
 .setting.stack { grid-template-columns: 1fr; }
 .setting.stack input[type="text"] { flex: 1; min-width: 0; }
-/* 背景音乐文件夹说明下面的「找到 N 首」，单独一行 */
-.setting-desc .found { margin-top: 2px; white-space: nowrap; }
+/* 「音乐文件夹」名称后面的「12 首」（js/settings.js）：小一号的灰字，没找到时是红字（.error）。
+   不另占一行，数出来的时候页面不跳（2026-12-13）；空着时不占地方 */
+.setting-name .found { margin-left: 10px; font-size: 12.5px; font-weight: 400; color: var(--muted); white-space: nowrap; }
+.setting-name .found.error { color: var(--danger); }
+.setting-name .found:empty { display: none; }
 
 /* 设置页原来的"是/否"开关（input.switch）2026-11-17 随最后一项「录完退出游戏」一起去掉了 */
 .segmented button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

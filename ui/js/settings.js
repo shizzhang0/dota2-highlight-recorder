@@ -148,11 +148,14 @@ export function showSettings(view, { onSaved }) {
   const music = segmented("settings.music", ["off", "folder"], settings.music);
   const musicVolume = segmented("settings.music.volume", ["low", "mid", "high"], settings.music_volume);
   const musicDir = el("input", { type: "text", value: settings.music_dir, placeholder: t("settings.music.dir.empty"), "aria-label": t("settings.music.dir") });
-  // 「找到 N 首」：文件夹改了就重新数（输入时等停一下再数）。单独一行，不跟在说明后面被折成两半（2026-12-08）
-  const musicFound = el("div", {});
+  // 文件夹里有几首：跟在「音乐文件夹」这个名称后面，小一号的灰字「12 首」，没找到是红字。
+  // 数是进页面后才数出来的：原来在说明下面单独占一行（2026-12-08，为了不跟在说明后面被折成两半），
+  // 数出来那一刻多出一行、下面的内容全往下跳（2026-12-13 用户：不要多一行）。名称那一行本来就在，后面添几个字不动别的。
+  // 文件夹改了就重新数：手输时等停一下再数（`wait`），进页面、点「选择」选好的马上数
+  const musicFound = el("span", { class: "found" });
   let countTimer = 0;
   let countFor = null;
-  const countMusic = () => {
+  const countMusic = (wait = 0) => {
     clearTimeout(countTimer);
     countTimer = setTimeout(async () => {
       const dir = musicDir.value.trim();
@@ -161,11 +164,11 @@ export function showSettings(view, { onSaved }) {
       if (countFor !== dir) return;
       musicFound.className = n > 0 ? "found" : "found error";
       musicFound.textContent = n < 0 ? "" : n > 0 ? t("settings.music.found", { n }) : t("settings.music.none");
-    }, 300);
+    }, wait);
   };
-  musicDir.addEventListener("input", countMusic);
+  musicDir.addEventListener("input", () => countMusic(300));
   const musicRows = [
-    row(t("settings.music.dir"), [t("settings.music.dir.hint"), musicFound], [musicDir, ...folderButtons(musicDir, "", countMusic)], true),
+    row([t("settings.music.dir"), musicFound], t("settings.music.dir.hint"), [musicDir, ...folderButtons(musicDir, "", () => countMusic())], true),
     row(t("settings.music.volume"), t("settings.music.volume.hint"), musicVolume.node),
   ];
   music.onset = (v) => musicRows.forEach((r) => { r.hidden = v !== "folder"; });
