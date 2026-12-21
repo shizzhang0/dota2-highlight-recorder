@@ -5,7 +5,7 @@
 <h1 align="center">Dota 2 Highlight Recorder</h1>
 
 <p align="center">
-  Pick a match, find the kills and multi-kills automatically, and have the game play them back while it records them to video.<br>
+  Pick matches, find the kills and multi-kills automatically, and have the game play them back to make single-match highlights or cross-match compilations.<br>
   Windows desktop app · nothing injected into the game, no game files modified
 </p>
 
@@ -35,17 +35,17 @@ Runs on Windows 10/11 (64-bit).
 ## How to use it
 
 1. **Pick a match**: "Local replays" lists the replays already downloaded in the game. If yours isn't there, enter the match ID and the app downloads it, getting the address from [OpenDota](https://www.opendota.com/) (only the match ID is sent). Downloads show in the list at the top right, and several can run at once.
-2. **Pick a player and videos**: on the match page, choose whose highlights to record (you by default). The timeline marks that player's kills and assists: each kill starts from when the fight actually began, kills close together are merged, and multi-kills are marked. Under "Recommended", tick the videos to make (kill highlights, triple kills and the like), or pick clips yourself under "Custom". Then choose a camera:
+2. **Pick a player and videos**: on the match page, choose whose highlights to record (you by default). The timeline marks that player's kills and assists: each kill starts from when the fight actually began, kills close together are merged, and multi-kills are marked. Under "Recommended", tick the videos to make (kill highlights, triple kills and the like); under "Custom", pick clips yourself for a single-match video or click "Add to compilation" to collect clips across several matches (reorder and name them in "Compilation draft" at the top right, up to 5 minutes). Then choose a camera:
    - **Hero chase**: the hero stays in the middle of the screen;
    - **Player view**: the player's own camera at the time.
-3. **Make the videos**: click "Make". The app starts Dota, plays the clips it needs back in the game and encodes them with the graphics card while recording. Once the clips are done the game closes, and the app adds the intro and transitions to make the videos.
-4. **See the results**: finished videos are under "Recorded", where you can play them, show them in the folder, or delete them.
+3. **Make the videos**: click "Make" (or "Start recording" in "Compilation draft"). The app starts Dota, plays the needed clips back match by match and encodes them with the graphics card while recording. Once the clips are done the game closes, and the app adds the intro, transitions and optional background music (pick your own music folder under Settings → Background music) to make the videos.
+4. **See the results**: finished videos are under "Recorded", grouped into Compilations and Highlights, where you can play them, show them in the folder, or delete them; clicking a compilation card shows all its included matches and clips.
 
 | Local replays | Recorded |
 | --- | --- |
 | ![Local replays](docs/images/matches-en.jpg) | ![Recorded](docs/images/videos-en.jpg) |
 
-File names follow the UI language and look like `9096983180_Sven_Kill_highlights.mp4`: match ID, hero, then what the video is. A second custom compilation of the same hero gets `_2`, then `_3`, and so on.
+File names follow the UI language: single-match videos look like `9096983180_Sven_Kill_highlights.mp4` (match ID, hero, video type), and compilations look like `Compilation_12-10_Highlights.mp4`. Duplicate names get `_2`, `_3`, and so on.
 
 ## What happens while recording
 
@@ -60,6 +60,7 @@ File names follow the UI language and look like `9096983180_Sven_Kill_highlights
 - Tested mainly on the Perfect World (China) client with an NVIDIA graphics card; the AMD and Intel encoder settings are written but untested.
 - The spectator hotkeys "follow player N" must be single keys (number keys 1–0 by default); combinations with Shift or Alt aren't supported.
 - Valve keeps replays for a limited time, so old matches may no longer be downloadable.
+- Only regular matches are supported; event and custom games can't be used to make highlights.
 
 ## Command line
 
