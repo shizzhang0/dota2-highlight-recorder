@@ -4,7 +4,7 @@ import { LANGS, t } from "./i18n.js";
 import { el } from "./format.js";
 import { musicCount, openLogs, pickFolder, reveal } from "./api.js";
 import { replaceSettings, settings } from "./state.js";
-import { appVersion, checkUpdate, installUpdate, isInstalled, lastUpdate, onUpdate, openReleasePage } from "./update.js";
+import { appVersion, checkUpdate, installUpdate, isInstalled, isInstalling, lastUpdate, onUpdate, openReleasePage } from "./update.js";
 import { recordingMatch } from "./record.js";
 
 /** 「关于」：版本号、检查更新、一键更新。不属于表单，不参与"有没有改过" */
@@ -31,10 +31,11 @@ function aboutRow(row) {
       isInstalled().then((installed) => {
         actionBtn.hidden = false;
         actionBtn.textContent = t(installed ? "upd.install" : "upd.download");
-        // 录制中不装：装新版会结束程序，游戏设置来不及恢复
-        const busy = installed && recordingMatch() !== null;
+        // 录制中或已在下载更新时不让再点
+        const busy = installed && (recordingMatch() !== null || isInstalling());
         actionBtn.disabled = busy;
-        actionBtn.title = busy ? t("upd.recording") : "";
+        actionBtn.title = !busy ? "" : isInstalling() ? t("upd.updating") : t("upd.recording");
+        if (installed && isInstalling()) status.textContent = t("upd.updating");
         actionBtn.onclick = installed ? install : openReleasePage;
       });
     }
@@ -51,7 +52,10 @@ function aboutRow(row) {
     checkBtn.disabled = false;
     actionBtn.disabled = false;
     status.className = "error";
-    status.textContent = err === "recording" ? t("upd.recording") : err === "portable" ? t("upd.portable") : t("upd.err", { error: err });
+    status.textContent = err === "recording" ? t("upd.recording")
+      : err === "updating" ? t("upd.updating")
+      : err === "portable" ? t("upd.portable")
+      : t("upd.err", { error: err });
   };
   checkBtn.addEventListener("click", () => checkUpdate());
   appVersion().then((v) => { version.textContent = `v${v}`; }).catch(() => {});
@@ -77,15 +81,20 @@ async function saveForm() {
 }
 
 /** 要离开设置页时调：没改过直接返回 true；改了没保存就问保存、不保存还是留下，返回能不能离开 */
-export function leaveSettings(dialog) {
+export function leaveSettings(dialog, onSaved) {
   if (!settingsDirty()) {
     form = null;
     return Promise.resolve(true);
   }
   return new Promise((done) => {
+    const onCancel = () => done(false);
     const close = async (choice) => {
+      dialog.removeEventListener("cancel", onCancel);
       dialog.close();
-      if (choice === "save") await saveForm();
+      if (choice === "save") {
+        await saveForm();
+        await onSaved?.();
+      }
       if (choice !== "stay") form = null;
       done(choice !== "stay");
     };
@@ -99,7 +108,8 @@ export function leaveSettings(dialog) {
       ),
     );
     // 按 Esc 当作留下
-    dialog.addEventListener("cancel", () => done(false), { once: true });
+    dialog.addEventListener("cancel", onCancel, { once: true });
+    if (dialog.open) dialog.close();
     dialog.showModal();
   });
 }

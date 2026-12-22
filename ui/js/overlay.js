@@ -1,6 +1,6 @@
 // 录制时盖在 Dota 画面左上角的置顶进度窗：第几个片段、这一段的进度、用时和预计、拦下了几次操作，一个停止按钮。
 // 位置和显示/收起由 Rust 侧管（跟着 Dota 窗口走），这里只听事件
-import { loadLang, resolve, t } from "./i18n.js";
+import { loadLang, resolve, t, uiText } from "./i18n.js";
 import { clock } from "./format.js";
 import { describe } from "./events.js";
 
@@ -35,12 +35,18 @@ async function start() {
     invoke("stop_recording");
   });
 
+  listen("language-changed", async (lang) => {
+    await loadLang(lang);
+    $("stop").textContent = t("ov.stop");
+  });
+
   listen("record-started", (s) => {
     estimated = s.estimated_secs;
     t0 = 0;
     stopping = false;
     clearInterval(timer);
     setState("recording");
+    $("stop").textContent = t("ov.stop");
     $("title").textContent = t("ov.preparing");
     $("step").textContent = t("rec.starting");
     $("time").textContent = "";
@@ -83,7 +89,7 @@ async function start() {
     clearInterval(timer);
     setState("stopping");
     $("title").textContent = t("ov.stopping");
-    $("step").textContent = reason;
+    $("step").textContent = uiText(reason);
     $("stop").disabled = true;
   });
 

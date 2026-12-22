@@ -204,7 +204,8 @@ fn play(s: &mut Session, rx: &gsi::Listener, id: u64, len: f32, speed: f32) -> R
         match rx.recv_timeout(Duration::from_millis(300)) {
             Ok(v) => {
                 let st = State::from_json(&v);
-                if st.match_id.is_some_and(|m| m != id) {
+                // 只认这场录像的包：主菜单心跳的 match_id 是 None，不能让它一直刷新 last_packet
+                if st.match_id != Some(id) {
                     continue;
                 }
                 last_packet = now;

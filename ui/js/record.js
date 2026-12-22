@@ -13,7 +13,8 @@ const listen = (name, fn) => window.__TAURI__.event.listen(name, (e) => fn(e.pay
 /** 开始前的确认框，返回用户是否点了开始 */
 export function confirmStart(dialog, { count, secs, minutes, overwrite, matches }) {
   return new Promise((done) => {
-    const close = (ok) => { dialog.close(); done(ok); };
+    const onCancel = () => done(false);
+    const close = (ok) => { dialog.removeEventListener("cancel", onCancel); dialog.close(); done(ok); };
     const native = settings.capture === "native";
     // 2026-11-20 起：一句录多少、多久，下面几条短要点。原来是四段话，最要紧的「录制时先别用电脑」埋在中间
     dialog.replaceChildren(
@@ -31,7 +32,8 @@ export function confirmStart(dialog, { count, secs, minutes, overwrite, matches 
         el("button", { type: "button", class: "primary", onclick: () => close(true) }, t("rec.confirm.start")),
       ),
     );
-    dialog.addEventListener("cancel", () => done(false), { once: true });
+    dialog.addEventListener("cancel", onCancel, { once: true });
+    if (dialog.open) dialog.close();
     dialog.showModal();
   });
 }
@@ -42,7 +44,8 @@ let asking = null;
 
 function ask(dialog, question, id) {
   return new Promise((done) => {
-    const close = (yes) => { asking = null; dialog.close(); done(yes); };
+    const onCancel = () => { asking = null; done(false); };
+    const close = (yes) => { dialog.removeEventListener("cancel", onCancel); asking = null; dialog.close(); done(yes); };
     asking = { id, close: () => close(null) };
     dialog.replaceChildren(
       el("h2", {}, t("rec.ask.title")),
@@ -53,7 +56,8 @@ function ask(dialog, question, id) {
         el("button", { type: "button", class: "primary", onclick: () => close(true) }, t("rec.ask.yes")),
       ),
     );
-    dialog.addEventListener("cancel", () => { asking = null; done(false); }, { once: true });
+    dialog.addEventListener("cancel", onCancel, { once: true });
+    if (dialog.open) dialog.close();
     dialog.showModal();
   });
 }
@@ -402,6 +406,7 @@ export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
         t("rec.cmp.failedOne", { n: gi + 1, hero: heroName(c.groups[gi].hero), id: c.groups[gi].match_id, reason: reason(x) }))),
       f.error ? el("p", { class: "error" }, t(`rec.fail.${f.error_kind ?? "other"}`)) : "",
       f.error ? el("details", { class: "fail-detail" }, el("summary", {}, t("rec.fail.detail")), el("p", { class: "muted" }, f.error)) : "",
+      f.history_error ? el("p", { class: "error" }, t("rec.result.historyError", { error: f.history_error })) : "",
       ...[rec.sizeNotRestored, rec.restoreFailed].filter(Boolean).map((text) => el("p", { class: "error" }, text)),
       kind === "done" ? "" : el("p", { class: "muted" }, t(kind === "partial" ? "rec.cmp.keep" : kind === "stopped" ? "rec.cmp.stoppedKeep" : "rec.cmp.errorKeep")),
       kind === "done" || !cmp.retry ? "" : el("div", { class: "choice" },
@@ -576,7 +581,8 @@ export function showRecordingFailed(view, message, back) {
 /** 正在录别的时又点了开始录制：说明一下，可以去看进度。返回是否点了"查看进度" */
 export function confirmBusy(dialog, matchId) {
   return new Promise((done) => {
-    const close = (view) => { dialog.close(); done(view); };
+    const onCancel = () => done(false);
+    const close = (view) => { dialog.removeEventListener("cancel", onCancel); dialog.close(); done(view); };
     dialog.replaceChildren(
       el("h2", {}, t("rec.busy.title")),
       el("p", {}, matchId ? t("rec.busy.what", { id: matchId }) : t("rec.busy.cmp")),
@@ -585,7 +591,8 @@ export function confirmBusy(dialog, matchId) {
         el("button", { type: "button", class: "primary", onclick: () => close(true) }, t("rec.busy.view")),
       ),
     );
-    dialog.addEventListener("cancel", () => done(false), { once: true });
+    dialog.addEventListener("cancel", onCancel, { once: true });
+    if (dialog.open) dialog.close();
     dialog.showModal();
   });
 }

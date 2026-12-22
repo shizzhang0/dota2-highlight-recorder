@@ -6,9 +6,24 @@
 //! **只对安装版生效**：插件装的是 NSIS 安装包。看 exe 旁边有没有 NSIS 写的 `uninstall.exe`，没有就当成
 //! 直接编译出来跑的，前端只给「打开下载页」。**录制中不装**：装新版会结束程序，游戏设置来不及恢复。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
+
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_updating() -> bool {
+    UPDATING.load(Ordering::SeqCst)
+}
+
+struct UpdatingGuard;
+impl Drop for UpdatingGuard {
+    fn drop(&mut self) {
+        UPDATING.store(false, Ordering::SeqCst);
+    }
+}
 
 /// 是不是 NSIS 装出来的：安装目录里有 `uninstall.exe`
 #[tauri::command]
@@ -54,6 +69,10 @@ async fn install(app: AppHandle) -> Result<(), String> {
     if !app_installed() {
         return Err("portable".into());
     }
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return Err("updating".into());
+    }
+    let _guard = UpdatingGuard;
     if crate::record::is_recording() {
         return Err("recording".into());
     }

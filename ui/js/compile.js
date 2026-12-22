@@ -170,6 +170,7 @@ export async function showCompile(view, nav) {
         el("button", { type: "button", class: "primary", onclick: () => close(true) }, t("cmp.clear")),
       ),
     );
+    if (dialog.open) dialog.close();
     dialog.showModal();
   }
 

@@ -115,8 +115,8 @@ function render() {
 
 async function go(page) {
   // 录制中也能换页（录制不再暂停，点主窗口不影响录制）；点导航上的"录制中"回到进度页
-  // 设置改了没保存：先问保存、不保存还是留下
-  if (current.name === "settings" && !(await leaveSettings(confirmDialog))) return;
+  // 设置改了没保存：先问保存、不保存还是留下；选择保存时同步应用可能变更的语言
+  if (current.name === "settings" && !(await leaveSettings(confirmDialog, applyLanguage))) return;
   current = page;
   render();
 }
@@ -252,12 +252,13 @@ quitBtn.addEventListener("click", async () => {
   }
 });
 
-/** 加载界面语言和对应语言的英雄名 */
+/** 加载界面语言和对应语言的英雄名，并通知置顶进度窗与确认弹窗同步切换 */
 async function applyLanguage() {
   const lang = resolve(settings.language);
   const [, names] = await Promise.all([loadLang(lang), api.heroNames(lang).catch(() => ({}))]);
   setHeroNames(names);
   applyStatic();
+  window.__TAURI__?.event?.emit("language-changed", lang).catch(() => {});
 }
 
 async function start() {

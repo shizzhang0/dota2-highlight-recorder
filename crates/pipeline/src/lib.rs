@@ -408,13 +408,17 @@ fn client_size() -> Option<(u32, u32)> {
 }
 
 /// 准备好游戏：GSI 配置、带 netcon 启动（必要时先请用户退出普通模式的游戏）、连上控制台。
-/// 第三个返回值：是不是我们带 `-w -h` 启动的（是的话录完要让游戏退出、把窗口大小改回去）
-/// 准备好游戏：要启动（或重启）的话带上分辨率启动，连上控制台。带 `-w -h` 启动了就把 `sized` 设成 true——
-/// 出错或停下时调用方也要靠它决定让游戏退出、改回窗口大小
-/// 第四个返回值是拦截输入（`block_input` 时）：游戏窗口一出现就开始拦（2026-11-18 用户定）。原来是镜头设好、开录时才拦，
+/// 若这次由我们带 `-w -h` 启动了游戏，会把 `(Steam 账号, 原先窗口大小)` 写入 `size_restore`——
+/// 录完、出错或停下时调用方靠它决定让游戏退出并改回原来的窗口大小。
+/// 第三个返回值是拦截输入（`block_input` 时）：游戏窗口一出现就开始拦（2026-11-18 用户定）。原来是镜头设好、开录时才拦，
 /// 启动、加载录像那一两分钟里按键照样进游戏，用户按了打开控制台的键，控制台被录进了视频。
 /// 游戏自己弹窗的话会点不掉，但 Dota 左上角的进度窗不在拦截范围里，那里的「停止录制」照样能点
-fn prepare(host: &dyn Host, o: &Options, diag: &Path, sized: &mut bool) -> Result<(Netcon, gsi::Listener, Option<game::input_guard::Guard>)> {
+fn prepare(
+    host: &dyn Host,
+    o: &Options,
+    diag: &Path,
+    size_restore: &mut Option<(u32, Option<(u32, u32)>)>,
+) -> Result<(Netcon, gsi::Listener, Option<game::input_guard::Guard>)> {
     gsi::check_port(o.gsi_port).context(Fail::GameStart)?;
     let changed = gsi::install(o.gsi_port).context(Fail::GameStart)?;
     let rx = gsi::listen(o.gsi_port).context(Fail::GameStart)?;
@@ -427,6 +431,8 @@ fn prepare(host: &dyn Host, o: &Options, diag: &Path, sized: &mut bool) -> Resul
         // 配置刚写入：除非游戏启动时就有同样的配置（上一轮写过、结束时删了），否则收不到包。
         // 暂停、尤其是游戏在后台时几秒才一个包，等久一点
         if changed && gsi::wait_for(&rx, Duration::from_secs(15), "GSI 包", |_| true).is_err() {
+            // 用户在等待 GSI 时点了停止，直接停下，不要再弹"是否重启游戏"
+            cancel::check()?;
             restart_needed(
                 host,
                 Ask {
@@ -453,14 +459,18 @@ fn prepare(host: &dyn Host, o: &Options, diag: &Path, sized: &mut bool) -> Resul
     if !dota_running() {
         ensure_steam(host)?;
         let account = game::steam::me().context("认不出 Steam 账号（Steam 没登录？）").context(Fail::Steam)?;
+        // 带 -w -h 启动的游戏退出时会把这个窗口大小写进显示设置；在 ensure_steam 之后、启动之前记下当前账号原来的大小
+        let original_size = game::steam::video(account).ok().and_then(|v| v.width.zip(v.height));
         // 带上用户在 Steam 里设的启动选项（例如国服的 -perfectworld），再加分辨率
         let mut extra = game::steam::launch_options(account).unwrap_or_default();
         if let Some((w, h)) = o.resolution {
             extra.extend(["-w".into(), w.to_string(), "-h".into(), h.to_string()]);
-            *sized = true;
         }
         host.event(Event::LaunchingGame { args: extra.clone() });
         game::launch::launch(NETCON_PORT, &extra).context(Fail::GameStart)?;
+        if o.resolution.is_some() {
+            *size_restore = Some((account, original_size));
+        }
         guard = guard_when_window(o, Duration::from_secs(180)).context(Fail::GameStart)?;
         game::launch::wait_netcon(NETCON_PORT, Duration::from_secs(180)).context(Fail::GameStart)?;
     }
@@ -489,8 +499,8 @@ pub fn prepare_plain(host: &dyn Host, gsi_port: u16, diag: &Path) -> Result<(Net
         block_input: false,
         return_focus: false,
     };
-    let mut sized = false;
-    match prepare(host, &o, diag, &mut sized) {
+    let mut size_restore = None;
+    match prepare(host, &o, diag, &mut size_restore) {
         Ok((con, rx, _)) => Ok((con, rx)),
         Err(e) => {
             let _ = gsi::remove();
@@ -687,21 +697,18 @@ fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut
     }
     movie::clean_leftovers(MOVIE_PREFIX);
 
-    // 带 -w -h 启动的游戏退出时会把这个窗口大小写进显示设置，先记下原来的
-    let account = game::steam::me();
-    let original_size = account.and_then(|a| game::steam::video(a).ok()).and_then(|v| v.width.zip(v.height));
-    let mut sized = false;
+    let mut size_restore = None;
     // 拦截输入从游戏窗口出现一直开到录完、恢复设置、让游戏退出之后才卸掉（做成品之前）
-    let (con, rx, guard) = match prepare(host, o, &diag, &mut sized) {
+    let (con, rx, guard) = match prepare(host, o, &diag, &mut size_restore) {
         Ok(v) => v,
         Err(e) => {
             // 还没开始改设置，只要删掉刚写的 GSI 配置
             let _ = gsi::remove();
             // 已经带 -w -h 启动了游戏：留着的话，它退出时会把这个大小写进显示设置，要让它退出、再改回原来的大小。
             // 2026-11-10 实测：启动中点了停止，游戏留着，之后它退出时写进了 1920×1080，下一轮还把它当成了"原来的大小"
-            if sized {
+            if let Some((account, original_size)) = size_restore {
                 let _hold = cancel::hold();
-                done.game_quit = quit_and_restore(host, account, original_size, Duration::from_secs(180));
+                done.game_quit = quit_and_restore(host, Some(account), original_size, Duration::from_secs(180));
             }
             return Err(e);
         }
@@ -715,10 +722,10 @@ fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut
     // 下面这些收尾也不能被取消打断
     let hold = cancel::hold();
     // 中途停下或出错时保留游戏，方便接着录（重新启动要多等约 40 秒）；保留的话把窗口恢复（万一被最小化了）
-    if sized {
+    if let Some((account, original_size)) = size_restore {
         // 我们带 -w -h 启动的：让它退出（卡死了就结束它），再把窗口大小改回去
         let _ = s.con().send("quit");
-        done.game_quit = quit_and_restore(host, account, original_size, Duration::from_secs(60));
+        done.game_quit = quit_and_restore(host, Some(account), original_size, Duration::from_secs(60));
     } else if o.quit && result.is_ok() {
         let _ = s.con().send("quit");
         done.game_quit = true;
