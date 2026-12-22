@@ -287,6 +287,75 @@ fn intro_card(app: &AppHandle, r: &replay::Replay, player: usize, n: &clips::Nam
 /// - 否则录「自定义」里勾的 `clips`（计划里的序号），`compile` 时两段以上拼成「自定义集锦」（勾没勾存进设置）。
 ///
 /// `camera` 是比赛页上选的镜头（存进设置），`lang` 是界面语言（通知和文件名用）。其他设置读当前保存的
+/// 占用录制状态的 RAII 守卫：准备阶段提前出错或后台录制线程 panic 时自动复位，
+/// 防止 `RUNNING` / `RECORDING` 永久卡在 true 导致应用锁死、连窗口都关不掉
+struct RunGuard {
+    app: AppHandle,
+    match_id: u64,
+    compilation: bool,
+    lang: String,
+    started: bool,
+    active: bool,
+}
+
+impl RunGuard {
+    fn acquire(app: AppHandle, match_id: u64, compilation: bool, lang: String) -> Result<Self, String> {
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return Err(crate::uierr::key("err.alreadyRecording"));
+        }
+        if compilation {
+            crate::compilation::RECORDING.store(true, Ordering::SeqCst);
+        }
+        Ok(Self { app, match_id, compilation, lang, started: false, active: true })
+    }
+
+    fn mark_started(&mut self) {
+        self.started = true;
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if self.compilation {
+            crate::compilation::RECORDING.store(false, Ordering::SeqCst);
+        }
+        if let Some((_, tx)) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(false);
+        }
+        hide_prompt(&self.app);
+        if self.started {
+            pipeline::applog::write("录制", "录制线程异常退出（panic），自动恢复应用状态");
+            let finished = Finished {
+                match_id: self.match_id,
+                compilation: self.compilation,
+                failed: Vec::new(),
+                history_error: None,
+                files: Vec::new(),
+                completed: Vec::new(),
+                selected: Vec::new(),
+                products: 0,
+                cancelled: None,
+                error_kind: None,
+                error: Some("录制线程发生内部异常，已自动重置状态".into()),
+                elapsed_secs: 0.0,
+                out_dir: String::new(),
+                game_open: game::window::dota_window().is_ok(),
+                speed: None,
+            };
+            finish_run(&self.app, finished, &self.lang);
+        } else {
+            RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_recording(
@@ -302,9 +371,7 @@ pub async fn start_recording(
     if clips.is_empty() && products.is_empty() {
         return Err(crate::uierr::key("err.noClips"));
     }
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return Err(crate::uierr::key("err.alreadyRecording"));
-    }
+    let mut guard = RunGuard::acquire(app.clone(), match_id, false, lang.clone())?;
     *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let custom = products.is_empty();
     let prepared = async {
@@ -322,6 +389,9 @@ pub async fn start_recording(
         let ff = Ffmpeg::locate((!ffmpeg.is_empty()).then(|| std::path::Path::new(ffmpeg)))
             .map_err(|_| crate::uierr::key("err.noFfmpeg"))?;
         let r = crate::matches::parsed(match_id).await?;
+        if player >= r.players.len() {
+            return Err(crate::uierr::with("err.noPlayer", serde_json::json!({ "n": player })));
+        }
         let p = settings.params();
         let plan = clips::plan(&r, player, &p);
         // 文件名跟着界面语言（2026-11-22 起）
@@ -385,18 +455,19 @@ pub async fn start_recording(
     let (o, ff, r, p, selected, metas) = match prepared {
         Ok(v) => v,
         Err(e) => {
-            RUNNING.store(false, Ordering::SeqCst);
             pipeline::applog::write("录制", &format!("没能开始：比赛 {match_id}，{e}"));
             return Err(e);
         }
     };
 
     cancel::reset();
+    guard.mark_started();
     let estimated_secs: f32 = selected.iter().map(|s| s.clip.estimated_seconds(&p)).sum();
     let videos = o.outputs.iter().map(|x| x.name.clone()).collect();
     let _ = app.emit("record-started", Started { clips: selected.len(), estimated_secs, videos });
     watch(&app);
     std::thread::spawn(move || {
+        let mut guard = guard;
         let host = AppHost { app: app.clone() };
         let time = crate::matches::now();
         let report = pipeline::run(&host, &r, player, &selected, &ff, &o);
@@ -482,6 +553,7 @@ pub async fn start_recording(
             game_open,
             speed: report.speed,
         };
+        guard.disarm();
         finish_run(&app, finished, &lang);
     });
     Ok(())
@@ -514,9 +586,7 @@ fn watch(app: &AppHandle) {
 /// 录得太少（不到 `MIN_SPEED_SECS` 秒画面）时不记：只录几秒的话，一点卡顿就让速度差很多
 fn keep_speed(report: &pipeline::Report) {
     if let Some(speed) = report.speed.filter(|s| (0.05..5.0).contains(s) && report.recorded_secs >= MIN_SPEED_SECS) {
-        let mut settings = crate::settings::get_settings();
-        settings.add_speed(speed);
-        let _ = crate::settings::save_settings(settings);
+        let _ = crate::settings::record_speed(speed);
     }
 }
 
@@ -543,10 +613,7 @@ fn finish_run(app: &AppHandle, finished: Finished, lang: &str) {
 #[tauri::command]
 pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bool, lang: String) -> Result<(), String> {
     use crate::compilation as cmp;
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return Err(crate::uierr::key("err.alreadyRecording"));
-    }
-    cmp::RECORDING.store(true, Ordering::SeqCst);
+    let mut guard = RunGuard::acquire(app.clone(), 0, true, lang.clone())?;
     *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let prepared = async {
         let draft = cmp::load();
@@ -586,14 +653,13 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
     let (draft, settings, ff, jobs) = match prepared {
         Ok(v) => v,
         Err(e) => {
-            RUNNING.store(false, Ordering::SeqCst);
-            cmp::RECORDING.store(false, Ordering::SeqCst);
             pipeline::applog::write("录制", &format!("合集没能开始：{e}"));
             return Err(e);
         }
     };
 
     cancel::reset();
+    guard.mark_started();
     let p = settings.params();
     let n = crate::matches::naming(&lang);
     let out_dir = PathBuf::from(&settings.out_dir);
@@ -604,6 +670,7 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
     let _ = app.emit("record-started", Started { clips: to_record, estimated_secs, videos: vec![name.clone()] });
     watch(&app);
     std::thread::spawn(move || {
+        let mut guard = guard;
         let host = AppHost { app: app.clone() };
         let started = std::time::Instant::now();
         let mut o = options(&settings, Vec::new());
@@ -716,6 +783,7 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
             products: usize::from(made.is_some()),
         };
         cmp::RECORDING.store(false, Ordering::SeqCst);
+        guard.disarm();
         finish_run(&app, finished, &lang);
     });
     Ok(())
@@ -729,7 +797,7 @@ fn piece_at(d: &crate::compilation::Draft, i: usize) -> Option<&crate::compilati
 /// 让录制用的游戏退出（导航栏的"退出"）
 #[tauri::command]
 pub fn quit_game() -> Result<(), String> {
-    game::netcon::Netcon::connect(2121).and_then(|mut c| c.send("quit")).map_err(|e| format!("{e:#}"))?;
+    game::netcon::send_once(2121, "quit").map_err(|e| format!("{e:#}"))?;
     GAME_OPEN.store(false, Ordering::SeqCst);
     Ok(())
 }

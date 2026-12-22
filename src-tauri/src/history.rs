@@ -97,12 +97,24 @@ fn path() -> Option<PathBuf> {
     std::env::var("APPDATA").ok().map(|d| PathBuf::from(d).join(r"dota2-highlight-recorder\history.json"))
 }
 
-fn load() -> Vec<Run> {
-    path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+fn load_from(p: &Path) -> Result<Vec<Run>, String> {
+    match std::fs::read_to_string(p) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| crate::uierr::detail("err.saveHistory", format!("{}: {e}", p.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(crate::uierr::detail("err.saveHistory", format!("{}: {e}", p.display()))),
+    }
 }
 
-fn store(runs: &[Run]) -> Result<(), String> {
+fn load_strict() -> Result<Vec<Run>, String> {
     let p = path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
+    load_from(&p)
+}
+
+fn load() -> Vec<Run> {
+    load_strict().unwrap_or_default()
+}
+
+fn store_to(p: &Path, runs: &[Run]) -> Result<(), String> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| crate::uierr::detail("err.saveHistory", e))?;
     }
@@ -110,13 +122,19 @@ fn store(runs: &[Run]) -> Result<(), String> {
     // 先写临时文件再改名，写到一半退出也不会把整个记录弄坏
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| crate::uierr::detail("err.saveHistory", format!("{}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, &p).map_err(|e| crate::uierr::detail("err.saveHistory", format!("{}: {e}", p.display())))
+    std::fs::rename(&tmp, p).map_err(|e| crate::uierr::detail("err.saveHistory", format!("{}: {e}", p.display())))
+}
+
+fn store(runs: &[Run]) -> Result<(), String> {
+    let p = path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
+    store_to(&p, runs)
 }
 
 /// 记一笔（录制线程结束时调用）
 pub fn add(run: Run) -> Result<(), String> {
-    let _g = LOCK.lock().unwrap();
-    let mut runs = load();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 写回前严格读盘：瞬时读取失败或文件损坏时拒绝覆盖，避免把整份历史清空
+    let mut runs = load_strict()?;
     runs.push(run);
     store(&runs)
 }
@@ -407,10 +425,8 @@ pub fn free_custom_name(out_dir: &Path, base: &str) -> String {
 ///   不然它们没文件、又不在成品里，会显示成「还有 N 个片段没录」；
 /// - 单段：去掉这一段，当它没录过（不算没录完）；
 /// - 一次录制什么都不剩了，这次的记录也去掉。
-#[tauri::command]
-pub fn delete_video(match_id: u64, player: usize, path: PathBuf) -> Result<(), String> {
-    let _g = LOCK.lock().unwrap();
-    let mut runs = load();
+fn delete_video_at(history_path: &Path, match_id: u64, player: usize, path: PathBuf) -> Result<(), String> {
+    let mut runs = load_from(history_path)?;
     if path.is_file() {
         recycle(std::slice::from_ref(&path))?;
     }
@@ -437,7 +453,14 @@ pub fn delete_video(match_id: u64, player: usize, path: PathBuf) -> Result<(), S
         r.clips.retain(|c| c.path.as_deref().is_some_and(Path::is_file) || !orphaned.contains(&c.file_name) || still.contains(&c.file_name));
     }
     runs.retain(|r| !(mine(r) && r.clips.is_empty() && r.products.is_empty() && r.compilation.is_none()));
-    store(&runs)
+    store_to(history_path, &runs)
+}
+
+#[tauri::command]
+pub fn delete_video(match_id: u64, player: usize, path: PathBuf) -> Result<(), String> {
+    let history_path = self::path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    delete_video_at(&history_path, match_id, player, path)
 }
 
 /// 把文件移到回收站（不是永久删除）
@@ -573,20 +596,22 @@ mod tests {
 
     #[test]
     fn delete_one_video_keeps_the_rest() {
-        // 假的 APPDATA，不碰真的录制记录；文件都不存在，不会去动回收站
+        // 直接指定临时文件路径，不改全局环境变量（并行跑单测不会互相干扰）；文件都不存在，不会去动回收站
         let dir = std::env::temp_dir().join(format!("d2hr-history-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("dota2-highlight-recorder")).unwrap();
-        unsafe { std::env::set_var("APPDATA", &dir) };
-        store(&[
-            // 两个成品共用 b；c 只在要删的成品里；d 是没录成的
-            run(0, vec![clip("a", None), clip("b", None), clip("c", None), clip("d", None)], vec![product("kills.mp4", &["a", "b", "c"]), product("triple.mp4", &["b"])]),
-            run(0, vec![clip("e", Some("e.mp4"))], vec![]),
-            run(1, vec![clip("a", None)], vec![product("other.mp4", &["a"])]),
-        ])
+        let p = dir.join("history.json");
+        store_to(
+            &p,
+            &[
+                // 两个成品共用 b；c 只在要删的成品里；d 是没录成的
+                run(0, vec![clip("a", None), clip("b", None), clip("c", None), clip("d", None)], vec![product("kills.mp4", &["a", "b", "c"]), product("triple.mp4", &["b"])]),
+                run(0, vec![clip("e", Some("e.mp4"))], vec![]),
+                run(1, vec![clip("a", None)], vec![product("other.mp4", &["a"])]),
+            ],
+        )
         .unwrap();
 
-        delete_video(7, 0, "kills.mp4".into()).unwrap();
-        let runs = load();
+        delete_video_at(&p, 7, 0, "kills.mp4".into()).unwrap();
+        let runs = load_from(&p).unwrap();
         let names = |r: &Run| r.clips.iter().map(|c| c.file_name.clone()).collect::<Vec<_>>();
         // a、c 跟着成品去掉；b 还在 triple 里；d 没录成，留着让用户接着录
         assert_eq!(names(&runs[0]), ["b", "d"]);
@@ -595,10 +620,21 @@ mod tests {
         assert_eq!(names(&runs[2]), ["a"]);
 
         // 删单段：这次录制什么都不剩了，整条记录也去掉
-        delete_video(7, 0, "e.mp4".into()).unwrap();
-        let runs = load();
+        delete_video_at(&p, 7, 0, "e.mp4".into()).unwrap();
+        let runs = load_from(&p).unwrap();
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(|r| r.clips.iter().all(|c| c.file_name != "e")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_history_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("d2hr-history-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("history.json");
+        std::fs::write(&p, "{ broken json").unwrap();
+        assert!(delete_video_at(&p, 7, 0, "kills.mp4".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ broken json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

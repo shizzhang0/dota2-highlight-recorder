@@ -283,15 +283,16 @@ function askDelete(dialog, title, what) {
 /** 高光视频：所有视频一整片网格，最近录的在前（2026-11-25 用户定；原来一场比赛的一个英雄一块、右上角删整块，
  *  窗口宽的时候右边大半空着）。删视频只在卡片上一个一个删。录完的结果 2026-11-17 起在录制页上原地显示 */
 export async function showVideos(view, nav) {
+  const alive = nav?.alive ?? (() => true);
   view.replaceChildren(el("div", { class: "loading" }, "…"));
   const [list, made] = await Promise.all([
     api.recordedMatches().catch((e) => {
-      view.replaceChildren(el("div", { class: "card error" }, e.message));
+      if (alive()) view.replaceChildren(el("div", { class: "card error" }, e.message));
       return null;
     }),
     api.compilations().catch(() => []),
   ]);
-  if (!list) return;
+  if (!list || !alive()) return;
   // 标题旁不写「5 场比赛 · 6 个视频」（2026-11-25 用户定，和比赛录像页一起去掉）
   const head = () => el("div", { class: "page-head" }, el("h1", {}, t("nav.videos")));
   const all = list.flatMap((m) => m.players.flatMap((p) => heroVideos(m, p)));

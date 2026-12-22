@@ -214,9 +214,23 @@ fn players_of(dota: &source2_demo::proto::c_game_info::CDotaGameInfo) -> Vec<Pla
 pub fn parse(path: impl AsRef<Path>) -> Result<Replay> {
     let path = path.as_ref();
     let file = File::open(path).with_context(|| format!("打不开录像 {}", path.display()))?;
-    let mut parser = Parser::from_reader(BufReader::new(file))?;
-    let result = parse_with(&mut parser).and_then(|r| sanity_check(&r).map(|()| r));
-    let build = parser.context().game_build();
+    let mut build = 0u32;
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Replay> {
+        let mut parser = Parser::from_reader(BufReader::new(file))?;
+        let r = parse_with(&mut parser);
+        build = parser.context().game_build();
+        r.and_then(|r| sanity_check(&r).map(|()| r))
+    })) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("内部异常");
+            Err(anyhow::anyhow!("解析录像时出错：{msg}"))
+        }
+    };
     result.map_err(|e| {
         if build > VERIFIED_GAME_BUILD {
             e.context(NewerReplay { build })
@@ -284,23 +298,20 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
                 let Some(victim) = player_of(&victim) else { continue };
                 let team = players[victim].team;
                 // 战斗日志推断不出记功：塔杀可能记给附近的敌方英雄，播报里的人也未必记功，
-                // 所以以同一 tick 计分板上击杀、助攻计数的增加为准
-                let mut take = |pick: fn(&mut ScoreChange) -> &mut i32| -> Vec<usize> {
-                    let mut got = Vec::new();
-                    for ch in c.score_changes.iter_mut() {
-                        if ch.tick != e.tick || players[ch.player].team == team {
-                            continue;
-                        }
-                        let n = pick(ch);
-                        if *n > 0 {
-                            *n -= 1;
-                            got.push(ch.player);
-                        }
+                // 所以以同一 tick 计分板上击杀、助攻计数的增加为准。
+                // 同一 tick 可能有两名敌方英雄各自拿到击杀：每次死亡最多只扣减 1 个玩家的击杀数（优先匹配致死英雄），
+                // 避免把同 tick 其他击杀者的功劳也一并吞掉
+                let killer = claim_kill(&mut c.score_changes, &players, e.tick, team, player_of(&attacker));
+                let mut assists = Vec::new();
+                for ch in c.score_changes.iter_mut() {
+                    if ch.tick != e.tick || players[ch.player].team == team {
+                        continue;
                     }
-                    got
-                };
-                let killer = take(|ch| &mut ch.kills).first().copied();
-                let assists = take(|ch| &mut ch.assists);
+                    if ch.assists > 0 {
+                        ch.assists -= 1;
+                        assists.push(ch.player);
+                    }
+                }
                 kills.push(Kill {
                     tick: e.tick,
                     game_time: clock(e.timestamp),
@@ -474,24 +485,34 @@ impl Collector {
             return Ok(());
         };
         let Some(start) = self.game_start_time else {
-            let start: f32 = property!(rules, "m_pGameRules.m_flGameStartTime");
+            let Some(start): Option<f32> = try_property!(rules, f32, "m_pGameRules.m_flGameStartTime") else {
+                return Ok(());
+            };
             if start > 0.0 {
                 self.game_start_time = Some(start);
                 self.lobby_type = try_property!(rules, u32, "m_pGameRules.m_lobbyType");
             }
             return Ok(());
         };
-        // 新录像没有 m_fGameTime，就用"网络 tick 减去累计暂停的 tick"推出引擎时间（与 opendota 的做法相同）
+        // 新录像没有 m_fGameTime，就用"网络 tick 减去累计暂停的 tick"推出引擎时间（与 opendota 的做法相同）。
+        // 全部用 try_property!：若未来 Dota 补丁改名/删字段，不在这里 panic，留给 sanity_check + NewerReplay 提示更新软件
         let now = match try_property!(rules, f32, "m_pGameRules.m_fGameTime") {
             Some(t) => t,
             None => {
-                let paused: bool = property!(rules, "m_pGameRules.m_bGamePaused");
+                let Some(paused): Option<bool> = try_property!(rules, bool, "m_pGameRules.m_bGamePaused") else {
+                    return Ok(());
+                };
                 let tick: i32 = if paused {
-                    property!(rules, "m_pGameRules.m_nPauseStartTick")
+                    let Some(t): Option<i32> = try_property!(rules, i32, "m_pGameRules.m_nPauseStartTick") else {
+                        return Ok(());
+                    };
+                    t
                 } else {
                     ctx.net_tick() as i32
                 };
-                let paused_ticks: i32 = property!(rules, "m_pGameRules.m_nTotalPausedTicks");
+                let Some(paused_ticks): Option<i32> = try_property!(rules, i32, "m_pGameRules.m_nTotalPausedTicks") else {
+                    return Ok(());
+                };
                 (tick - paused_ticks) as f32 / TICKS_PER_SECOND
             }
         };
@@ -605,5 +626,47 @@ impl Collector {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// 为一次死亡认领最多一名敌方击杀者：优先匹配战斗日志里的致死英雄，找不到再取同 tick 第一个击杀数增加的敌方玩家
+fn claim_kill(
+    changes: &mut [ScoreChange],
+    players: &[Player],
+    tick: u32,
+    victim_team: i32,
+    preferred: Option<usize>,
+) -> Option<usize> {
+    if let Some(pref) = preferred
+        && players.get(pref).is_some_and(|p| p.team != victim_team)
+        && let Some(ch) = changes.iter_mut().find(|ch| ch.tick == tick && ch.player == pref && ch.kills > 0)
+    {
+        ch.kills -= 1;
+        return Some(pref);
+    }
+    let ch = changes.iter_mut().find(|ch| ch.tick == tick && players[ch.player].team != victim_team && ch.kills > 0)?;
+    ch.kills -= 1;
+    Some(ch.player)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player(id: usize, team: i32) -> Player {
+        Player { player_id: id, name: format!("p{id}"), account_id: id as u32, team, hero: format!("npc_dota_hero_h{id}") }
+    }
+
+    #[test]
+    fn same_tick_kills_do_not_steal_each_other() {
+        let players = vec![player(0, 2), player(1, 2), player(2, 3), player(3, 3)];
+        let mut changes = vec![
+            ScoreChange { tick: 100, player: 0, kills: 1, assists: 0 },
+            ScoreChange { tick: 100, player: 1, kills: 1, assists: 0 },
+        ];
+        // 同一 tick 上天辉 #1 和 #0 各自击杀了一名夜魇英雄
+        assert_eq!(claim_kill(&mut changes, &players, 100, 3, Some(1)), Some(1));
+        assert_eq!(claim_kill(&mut changes, &players, 100, 3, Some(0)), Some(0));
+        assert_eq!(claim_kill(&mut changes, &players, 100, 3, None), None);
     }
 }

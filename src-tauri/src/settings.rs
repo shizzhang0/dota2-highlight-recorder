@@ -1,10 +1,13 @@
 //! 设置：存在 `%APPDATA%\dota2-highlight-recorder\settings.json`。读不到或缺项就用默认值。
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::matches::Rules;
+
+static LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -117,13 +120,35 @@ fn path() -> Option<PathBuf> {
     std::env::var("APPDATA").ok().map(|d| PathBuf::from(d).join(r"dota2-highlight-recorder\settings.json"))
 }
 
+fn read_from(p: &Path) -> Option<Settings> {
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(Settings::migrated)
+}
+
+fn write_atomic(p: &Path, settings: &Settings) -> Result<(), String> {
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    // 先写临时文件再改名，写到一半退出也不会把整个设置文件截断清空
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| crate::uierr::detail("err.saveSettings", format!("{}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, p).map_err(|e| crate::uierr::detail("err.saveSettings", format!("{}: {e}", p.display())))
+}
+
+fn save_to(p: &Path, mut settings: Settings) -> Result<(), String> {
+    // 实测录制速度由后端在录制结束后写入；前端缓存的 settings 往往是启动时读的旧值，
+    // 保存用户改动的设置时保留磁盘上最新的实测速度，避免被前端旧缓存覆盖
+    if let Some(disk) = read_from(p) {
+        settings.measured_speed = disk.measured_speed;
+        settings.measured_speeds = disk.measured_speeds;
+    }
+    write_atomic(p, &settings)
+}
+
 #[tauri::command]
 pub fn get_settings() -> Settings {
-    path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-        .map(Settings::migrated)
-        .unwrap_or_default()
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    path().and_then(|p| read_from(&p)).unwrap_or_default()
 }
 
 impl Settings {
@@ -140,11 +165,17 @@ impl Settings {
 #[tauri::command]
 pub fn save_settings(settings: Settings) -> Result<(), String> {
     let p = path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::write(&p, text).map_err(|e| crate::uierr::detail("err.saveSettings", format!("{}: {e}", p.display())))
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_to(&p, settings)
+}
+
+/// 录制结束后由后端更新实测速度（持锁读改写，避免和前端保存设置互相覆盖）
+pub fn record_speed(speed: f32) -> Result<(), String> {
+    let p = path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut settings = read_from(&p).unwrap_or_default();
+    settings.add_speed(speed);
+    write_atomic(&p, &settings)
 }
 
 /// 设置页背景音乐的「找到 N 首」：文件夹里（含子文件夹）能当背景音乐的文件有几个
@@ -224,5 +255,25 @@ mod tests {
     #[test]
     fn no_speed_yet() {
         assert_eq!(Settings::default().speed(), None);
+    }
+
+    #[test]
+    fn save_preserves_measured_speeds() {
+        let dir = std::env::temp_dir().join(format!("d2hr-settings-test-{}", std::process::id()));
+        let p = dir.join("settings.json");
+        let mut initial = Settings::default();
+        initial.add_speed(0.75);
+        initial.add_speed(0.82);
+        write_atomic(&p, &initial).unwrap();
+
+        // 模拟前端用启动时的旧缓存（无实测速度）修改了语言并保存
+        let stale = Settings { language: "en".into(), ..Settings::default() };
+        save_to(&p, stale).unwrap();
+
+        let after = read_from(&p).unwrap();
+        assert_eq!(after.language, "en");
+        assert_eq!(after.measured_speeds, vec![0.75, 0.82]);
+        assert_eq!(after.measured_speed, Some(0.82));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

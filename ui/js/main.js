@@ -70,7 +70,12 @@ function syncPending() {
 }
 const refreshPending = () => api.compilationDraft().then(setPending).catch(() => {});
 
+/** 每次切页自增，供异步加载页面在 await 回来后确认用户还没切走，避免旧请求覆盖新页面 */
+let navSeq = 0;
+
 function render() {
+  const seq = ++navSeq;
+  const alive = () => navSeq === seq;
   // 比赛页算在它是从哪进来的那一项下面；待录合集页和从它进的比赛页算在「待录合集」下面；
   // 做好的合集的页面和从它进的比赛页算在「高光视频」下面
   const at = current.name === "made" ? "videos"
@@ -88,13 +93,14 @@ function render() {
       onRetry: retry,
       cmp: { back: nav.compile, retry: () => recordCompilation({}), useRecorded: () => recordCompilation({ onlyRecorded: true }) },
     });
-    case "compile": return showCompile(view, { ...nav, dialog: confirmDialog, recordCompilation });
+    case "compile": return showCompile(view, { ...nav, alive, dialog: confirmDialog, recordCompilation });
     case "made": return showMade(view, current.path, { ...nav, dialog: confirmDialog });
     case "settings": return showSettings(view, { onSaved: settingsSaved });
     case "match": {
       const { from, made } = current;
       return showMatch(view, current.id, {
         ...nav,
+        alive,
         player: current.player,
         preselect: current.preselect,
         preselectProducts: current.preselectProducts,
@@ -102,7 +108,7 @@ function render() {
         backLabel: t(from === "videos" ? "nav.backVideos" : from === "compile" ? "rec.cmp.backCmp" : from === "made" ? "made.back" : "nav.backMatches"),
       });
     }
-    case "videos": return showVideos(view, { ...nav, dialog: confirmDialog });
+    case "videos": return showVideos(view, { ...nav, alive, dialog: confirmDialog });
     default: return showHome(view, confirmDialog, nav);
   }
 }

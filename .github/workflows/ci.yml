@@ -48,6 +48,9 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: 测试
+        run: cargo test --workspace --locked
+
       # release 才是实际发出去的那个（windows_subsystem 只在 release 生效）
       - name: 构建
         run: cargo build --workspace --release --locked
