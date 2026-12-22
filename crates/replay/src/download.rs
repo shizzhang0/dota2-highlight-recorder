@@ -10,7 +10,7 @@
 //! 下载时报进度（`Progress`），可以取消（`cancel` 标记设成 true，错误里带 [`Cancelled`]）；边下边解压写盘，不把整个压缩包读进内存。
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -86,48 +86,79 @@ fn not_found(e: &ureq::Error) -> bool {
 
 /// 网络问题（连接被断、TLS 握手失败、超时）重试 2 次，每次隔 2 秒；服务器给了明确状态码（404 等）的不重试。
 /// 2026-11-10 实测连 OpenDota 偶尔握手时被断（`native-tls: unexpected EOF during handshake`），马上再试就好了
-fn with_retry<T>(mut call: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+fn with_retry<T>(cancel: Option<&AtomicBool>, mut call: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
     let mut tries = 0;
     loop {
         match call() {
             Err(e) if !matches!(e, ureq::Error::StatusCode(_)) && tries < 2 => {
                 tries += 1;
-                std::thread::sleep(Duration::from_secs(2));
+                for _ in 0..8 {
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
             r => return r,
         }
     }
 }
 
-fn agent() -> Agent {
+fn tls_config() -> TlsConfig {
+    // 用 Windows 证书库校验，而不是 ureq 自带的根证书列表
+    TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build()
+}
+
+/// 查 OpenDota API 用：请求小，给较短的总超时
+fn api_agent() -> Agent {
     Agent::config_builder()
-        // 用 Windows 证书库校验，而不是 ureq 自带的根证书列表
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
-        .timeout_global(Some(Duration::from_secs(300)))
+        .tls_config(tls_config())
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(45)))
         .build()
         .into()
 }
 
-fn opendota_match(match_id: u64) -> Result<serde_json::Value> {
-    let mut resp = match with_retry(|| agent().get(format!("{OPENDOTA}/matches/{match_id}")).call()) {
+/// 下大录像用：不设总时长硬上限（慢网速下 100MB 录像可能超过 5 分钟），改为连接与收包超时
+fn stream_agent() -> Agent {
+    Agent::config_builder()
+        .tls_config(tls_config())
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(60)))
+        .build()
+        .into()
+}
+
+fn opendota_match(match_id: u64, cancel: Option<&AtomicBool>) -> Result<serde_json::Value> {
+    let agent = api_agent();
+    let mut resp = match with_retry(cancel, || agent.get(format!("{OPENDOTA}/matches/{match_id}")).call()) {
         Err(e) if not_found(&e) => return Err(Unavailable::NoMatch.into()),
-        r => r.context("查询 OpenDota 比赛详情失败")?,
+        Err(e) => {
+            if let Some(c) = cancel {
+                check(c)?;
+            }
+            return Err(e).context("查询 OpenDota 比赛详情失败");
+        }
+        Ok(r) => r,
     };
-    resp.body_mut()
-        .read_json()
-        .context("OpenDota 返回的不是 JSON")
+    resp.body_mut().read_json().context("OpenDota 返回的不是 JSON")
 }
 
 /// OpenDota 已知的录像地址；还没取到 salt 时为 None
 pub fn replay_url(match_id: u64) -> Result<Option<String>> {
-    let v = opendota_match(match_id)?;
+    replay_url_with(match_id, None)
+}
+
+fn replay_url_with(match_id: u64, cancel: Option<&AtomicBool>) -> Result<Option<String>> {
+    let v = opendota_match(match_id, cancel)?;
     Ok(v["replay_url"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
 }
 
 /// OpenDota（即 Valve 官方统计）里每个玩家的击杀、死亡数，按录像里的玩家序号 0–9 排列，
 /// 用来核对解析结果。OpenDota 的 player_slot 是 0–4 和 128–132
 pub fn official_kills_deaths(match_id: u64) -> Result<Vec<(u32, u32)>> {
-    let v = opendota_match(match_id)?;
+    let v = opendota_match(match_id, None)?;
     let players = v["players"].as_array().context("OpenDota 没有这场比赛的玩家数据")?;
     let mut out = vec![(0, 0); 10];
     for p in players {
@@ -155,11 +186,15 @@ pub fn download_match(match_id: u64, dest: &Path, progress: &mut dyn FnMut(Progr
 /// 请 OpenDota 去取这场比赛的录像信息，然后等它给出地址（每 10 秒问一次，免得请求太多；每秒报一次等了多久）
 pub fn request_replay_url(match_id: u64, wait: Duration, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<String> {
     progress(Progress::FindingUrl);
-    if let Some(url) = replay_url(match_id)? {
+    if let Some(url) = replay_url_with(match_id, Some(cancel))? {
         return Ok(url);
     }
     check(cancel)?;
-    with_retry(|| agent().post(format!("{OPENDOTA}/request/{match_id}")).send_empty()).context("请求 OpenDota 解析失败")?;
+    let agent = api_agent();
+    if let Err(e) = with_retry(Some(cancel), || agent.post(format!("{OPENDOTA}/request/{match_id}")).send_empty()) {
+        check(cancel)?;
+        return Err(e).context("请求 OpenDota 解析失败");
+    }
     let started = Instant::now();
     let mut asked = Instant::now();
     while started.elapsed() < wait {
@@ -170,7 +205,7 @@ pub fn request_replay_url(match_id: u64, wait: Duration, progress: &mut dyn FnMu
         }
         if asked.elapsed() >= Duration::from_secs(10) {
             asked = Instant::now();
-            if let Some(url) = replay_url(match_id)? {
+            if let Some(url) = replay_url_with(match_id, Some(cancel))? {
                 return Ok(url);
             }
         }
@@ -204,36 +239,110 @@ impl<R: Read> Read for Counting<'_, R> {
     }
 }
 
+/// 读满最多 4 字节文件头（不能只调一次 fill_buf：弱网首包可能只有 1–3 字节，会误判格式）
+fn read_head(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(4);
+    let mut buf = [0u8; 4];
+    while head.len() < 4 {
+        let n = r.read(&mut buf[..4 - head.len()])?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    Ok(head)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Format {
+    Zstd,
+    Bzip2,
+    Raw,
+}
+
+fn detect_format(head: &[u8]) -> Option<Format> {
+    match head {
+        [0x28, 0xB5, 0x2F, 0xFD] => Some(Format::Zstd),
+        [b'B', b'Z', b'h', _] => Some(Format::Bzip2),
+        [b'P', b'B', b'D', b'E'] => Some(Format::Raw),
+        _ => None,
+    }
+}
+
 /// 下载并解压到 dest（.dem），边下边解压。服务器上的文件虽然叫 .dem.bz2，实际可能是 zstd 压缩，按文件头识别
 pub fn download(url: &str, dest: &Path, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<()> {
     check(cancel)?;
-    let mut resp = match with_retry(|| agent().get(url).call()) {
+    let agent = stream_agent();
+    let mut resp = match with_retry(Some(cancel), || agent.get(url).call()) {
         Err(e) if not_found(&e) => return Err(Unavailable::Expired.into()),
-        r => r.with_context(|| format!("下载失败 {url}"))?,
+        Err(e) => {
+            check(cancel)?;
+            return Err(e).with_context(|| format!("下载失败 {url}"));
+        }
+        Ok(r) => r,
     };
     let total = resp.body().content_length();
     progress(Progress::Downloading { done: 0, total });
     let body = resp.body_mut().with_config().limit(u64::MAX).reader();
     let counting = Counting { inner: body, done: 0, total, reported: Instant::now(), progress: &mut *progress, cancel };
     let mut src = BufReader::with_capacity(1 << 16, counting);
-    let head: Vec<u8> = src.fill_buf()?.iter().take(4).copied().collect();
-
-    let mut out = BufWriter::new(File::create(dest).with_context(|| format!("无法写入 {}", dest.display()))?);
-    let copied = match head.as_slice() {
-        [0x28, 0xB5, 0x2F, 0xFD] => {
-            let mut d = ruzstd::decoding::StreamingDecoder::new(&mut src).context("zstd 解压失败")?;
-            std::io::copy(&mut d, &mut out)
+    let head = match read_head(&mut src) {
+        Ok(h) => h,
+        Err(e) => {
+            check(cancel)?;
+            return Err(e).context("读取录像文件头失败");
         }
-        [b'B', b'Z', b'h', _] => std::io::copy(&mut bzip2::read::BzDecoder::new(&mut src), &mut out),
-        [b'P', b'B', b'D', b'E'] => std::io::copy(&mut src, &mut out),
-        _ => bail!("无法识别的录像文件格式"),
+    };
+    let Some(fmt) = detect_format(&head) else {
+        bail!("无法识别的录像文件格式");
+    };
+    let mut full = Cursor::new(head).chain(src);
+    let mut out = BufWriter::new(File::create(dest).with_context(|| format!("无法写入 {}", dest.display()))?);
+    let copied = match fmt {
+        Format::Zstd => match ruzstd::decoding::StreamingDecoder::new(&mut full) {
+            Ok(mut d) => std::io::copy(&mut d, &mut out).context("下载或解压失败"),
+            Err(e) => {
+                check(cancel)?;
+                Err(e).context("zstd 解压失败")
+            }
+        },
+        Format::Bzip2 => std::io::copy(&mut bzip2::read::BzDecoder::new(&mut full), &mut out).context("下载或解压失败"),
+        Format::Raw => std::io::copy(&mut full, &mut out).context("下载或解压失败"),
     };
     if copied.is_err() {
         check(cancel)?;
     }
-    copied.context("下载或解压失败")?;
-    drop(src);
+    copied?;
+    drop(full);
     progress(Progress::Saving);
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OneByte<'a>(&'a [u8]);
+    impl Read for OneByte<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.0[0];
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn short_first_reads_still_detect_format_and_preserve_stream() {
+        let payload = b"PBDEMS2_hello";
+        let mut r = OneByte(payload);
+        let head = read_head(&mut r).unwrap();
+        assert_eq!(detect_format(&head), Some(Format::Raw));
+        let mut all = Vec::new();
+        Cursor::new(head).chain(r).read_to_end(&mut all).unwrap();
+        assert_eq!(all, payload);
+    }
 }

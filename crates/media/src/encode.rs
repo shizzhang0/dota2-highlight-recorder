@@ -219,9 +219,10 @@ impl Ffmpeg {
         for (p, _) in inputs {
             cmd.arg("-i").arg(p);
         }
-        for l in layers {
-            // 一张图循环成几秒的画面，60 帧让淡入淡出、滑动够顺
-            cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{:.2}", crate::intro::layer_secs(l.hide_at)), "-i"]).arg(l.png);
+        for (l, &(at, _)) in layers.iter().zip(&placed) {
+            // 一张图循环成几秒的画面，60 帧让淡入淡出、滑动够顺；截到剩余视频时长以内，免得短结尾片段后多出一截黑屏
+            let dur = crate::intro::layer_secs(l.hide_at).min((total - at).max(0.05));
+            cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{dur:.2}"), "-i"]).arg(l.png);
         }
         if let Some((t, _)) = &track {
             // 音乐是最后一个输入，不够长就从头再放（滤镜图里截到成品那么长）

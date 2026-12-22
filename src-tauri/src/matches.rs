@@ -350,7 +350,7 @@ pub(crate) async fn parsed(match_id: u64) -> Result<Arc<Replay>, String> {
 
 /// 删除本地录像（一场或多场）：一起移到回收站，游戏里也就看不到了（国服客户端进某些录像会闪退，用户要能清掉）。
 /// 录过的视频、录制记录不动。录制中不让删，录制要用这些文件。已经不在的跳过
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_replays(match_ids: Vec<u64>) -> Result<(), String> {
     if crate::record::is_recording() {
         return Err(crate::uierr::key("err.busyDelete"));
@@ -578,13 +578,14 @@ pub async fn plan(match_id: u64, player: usize, rules: Rules, lang: String) -> R
     let exists = |name: &str| out_dir.join(format!("{name}.mp4")).is_file();
     let n = naming(&lang);
     let plan = clips::plan(&r, player, &p);
+    let made_files = crate::history::product_files(match_id, player);
     let products = clips::products(&r, &plan)
         .iter()
         .map(|x| {
             let file_name = x.file_name(&r, &plan, &n);
             let one = (!x.kind.is_collection() && x.clips.len() == 1).then(|| &plan[x.clips[0]]);
             // 做过没有看录制记录里有没有这种成品（文件还在），不看文件名：文件名跟着界面语言变，换了语言也要认得出来
-            let made = crate::history::product_file(match_id, player, x.kind.key());
+            let made = made_files.get(x.kind.key()).cloned();
             ProductRow {
                 id: x.id(),
                 kind: x.kind.key(),
@@ -649,7 +650,7 @@ pub fn naming(language: &str) -> clips::Naming {
 }
 
 /// 英雄显示名（读游戏的本地化文件）。`language` 是界面语言 "zh-CN" / "en"；读不到返回空表，前端退回内部名
-#[tauri::command]
+#[tauri::command(async)]
 pub fn hero_names(language: String) -> HashMap<String, String> {
     hero_names_for(&language)
 }

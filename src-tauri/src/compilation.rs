@@ -585,7 +585,7 @@ pub fn compilations() -> Vec<MadeView> {
 }
 
 /// 删一个合集（卡片上的垃圾桶）：文件移到回收站，记录里去掉它
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_compilation(path: PathBuf) -> Result<(), String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all: Vec<Made> = read_json_strict("compilations.json")?;

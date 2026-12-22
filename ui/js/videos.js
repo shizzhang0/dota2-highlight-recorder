@@ -57,7 +57,7 @@ function playerDialog() {
   });
   video.addEventListener("error", () => { if (video.getAttribute("src")) error.hidden = false; });
   document.body.append(dialog);
-  player = { dialog, title, video, error, reveal, external };
+  player = { dialog, title, video, error, reveal, external, close };
   return player;
 }
 
@@ -71,6 +71,12 @@ export async function play(path, name) {
     alert(e.message);
     return;
   }
+  // 每次打开按当前语言刷新静态文案（切完语言不用重启）
+  p.error.textContent = t("videos.play.error");
+  p.reveal.textContent = t("videos.reveal");
+  p.external.textContent = t("videos.play.system");
+  p.close.setAttribute("aria-label", t("videos.play.close"));
+  p.close.title = t("videos.play.close");
   p.title.replaceChildren(...[name].flat().filter(Boolean));
   p.error.hidden = true;
   p.reveal.onclick = () => api.reveal(path);
@@ -81,7 +87,7 @@ export async function play(path, name) {
   p.video.src = url;
   // 播放情况记进应用日志（playlog.js），查卡顿用
   watchPlayback(p.video, path.split(/[\\/]/).pop());
-  p.dialog.showModal();
+  if (!p.dialog.open) p.dialog.showModal();
 }
 
 // 「在文件夹中显示」用文件夹图标（2026-11-12 用户要的，原来写着"文件夹"三个字）
@@ -266,7 +272,8 @@ function heroVideos(m, p) {
  * 留着文件（确认框里的勾），2026-11-19 用户定不要这个选项。删错了还能从回收站找回 */
 function askDelete(dialog, title, what) {
   return new Promise((resolve) => {
-    const done = (ok) => { dialog.close(); resolve(ok); };
+    const onCancel = () => resolve(false);
+    const done = (ok) => { dialog.removeEventListener("cancel", onCancel); dialog.close(); resolve(ok); };
     dialog.replaceChildren(
       el("h2", {}, title),
       el("p", {}, what),
@@ -275,7 +282,8 @@ function askDelete(dialog, title, what) {
         el("button", { type: "button", class: "primary", onclick: () => done(true) }, t("videos.delete.ok")),
       ),
     );
-    dialog.addEventListener("cancel", () => resolve(false), { once: true });
+    dialog.addEventListener("cancel", onCancel, { once: true });
+    if (dialog.open) dialog.close();
     dialog.showModal();
   });
 }

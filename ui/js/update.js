@@ -70,10 +70,15 @@ export function isInstalled() {
 export const appVersion = () => invoke("app_version");
 export const openReleasePage = () => invoke("open_release_page");
 
+let installing = false;
+export function isInstalling() { return installing; }
+
 /** 一键更新：下载、验签、静默安装，装完程序自己重启。`onProgress(已下字节, 总字节|null)`。
  * 成功时程序在安装器启动那一刻就结束了，这个 Promise 不会有结果；有结果就是失败，值是错误
- * （"portable" 不是安装版、"recording" 正在录制、"none" 没有可装的更新，其余是原文） */
+ * （"portable" 不是安装版、"recording" 正在录制、"updating" 已在下载、"none" 没有可装的更新，其余是原文） */
 export async function installUpdate(onProgress) {
+  if (installing) return "updating";
+  installing = true;
   const off = await window.__TAURI__.event.listen("update-progress", (e) => onProgress?.(e.payload.downloaded, e.payload.total));
   try {
     await invoke("update_install");
@@ -81,6 +86,7 @@ export async function installUpdate(onProgress) {
   } catch (e) {
     return String(e);
   } finally {
+    installing = false;
     off();
   }
 }

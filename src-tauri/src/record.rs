@@ -300,6 +300,9 @@ struct RunGuard {
 
 impl RunGuard {
     fn acquire(app: AppHandle, match_id: u64, compilation: bool, lang: String) -> Result<Self, String> {
+        if crate::updater::is_updating() {
+            return Err(crate::uierr::key("err.updating"));
+        }
         if RUNNING.swap(true, Ordering::SeqCst) {
             return Err(crate::uierr::key("err.alreadyRecording"));
         }
@@ -566,9 +569,9 @@ fn watch(app: &AppHandle) {
     std::thread::spawn(move || {
         let (mut stopping, mut blocked, mut overlay_at) = (false, 0, None);
         while RUNNING.load(Ordering::SeqCst) {
-            if !stopping && let Some(reason) = cancel::pending() {
+            if !stopping && cancel::pending().is_some() {
                 stopping = true;
-                let _ = watcher.emit("record-stopping", reason.describe());
+                let _ = watcher.emit("record-stopping", crate::uierr::key("rec.result.stoppedManual"));
                 hide_prompt(&watcher);
             }
             let now = game::input_guard::blocked();
@@ -593,14 +596,13 @@ fn keep_speed(report: &pipeline::Report) {
 /// 录制结束：记下结果、告诉界面、收起进度窗、弹通知
 fn finish_run(app: &AppHandle, finished: Finished, lang: &str) {
     *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished.clone());
-    RUNNING.store(false, Ordering::SeqCst);
     // 主窗口显示这场比赛的录制详情；不抢前台（用户可能在用别的程序），点通知或任务栏图标就能看到。
-    // 先发给界面，再收进度窗、弹通知：2026-11-18 录完后历史记录写好了，界面却一直停在「录制中」，
-    // 不知道卡在哪一步，所以界面最要紧的这一步放最前面，前后都记进日志
+    // 先发给界面、收起进度窗，再释放 RUNNING：避免紧接着开始下一轮录制时被上一轮的 hide_overlay 误关浮层
     pipeline::applog::write("录制", &format!("告诉界面录完了：{}", if finished.compilation { "合集".to_owned() } else { format!("比赛 {}", finished.match_id) }));
     let _ = app.emit("record-finished", finished.clone());
     // 进度窗录完立刻收起：结果在主窗口和系统通知里（留几秒的话会浮在用户正在用的程序上，2026-11-10 用户定）
     hide_overlay(app);
+    RUNNING.store(false, Ordering::SeqCst);
     notify(app, &finished, lang);
     pipeline::applog::write("录制", "收起进度窗、弹完通知");
 }
@@ -706,6 +708,7 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
             draft.groups.iter().map(|g| (g, g.clips.iter().filter(|c| c.recorded()).collect::<Vec<_>>())).filter(|(_, c)| !c.is_empty()).collect();
         let complete = draft.groups.iter().flat_map(|g| &g.clips).all(cmp::Piece::recorded);
         let mut made = None;
+        let mut history_error = None;
         if cancelled.is_none() && error.is_none() && failed.is_empty() && (complete || only_recorded) && !used.is_empty() {
             let hero_name = |id: &str| n.heroes.get(id).cloned().unwrap_or_else(|| id.to_owned());
             let asset = |p: String| bundled_webp(&app, p);
@@ -748,8 +751,11 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
                     };
                     match cmp::add_made(m) {
                         Ok(()) => cmp::finished(),
-                        // 记不下来就先不清空草稿：录好的片段还在，合集文件也在输出目录里
-                        Err(e) => pipeline::applog::write("录制", &format!("合集做好了，但没能记进高光视频：{e}")),
+                        // 记不下来就先不清空草稿：录好的片段还在，合集文件也在输出目录里；如实告诉界面
+                        Err(e) => {
+                            pipeline::applog::write("录制", &format!("合集做好了，但没能记进高光视频：{e}"));
+                            history_error = Some(e);
+                        }
                     }
                     made = Some(file);
                 }
@@ -768,7 +774,7 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
             match_id: 0,
             compilation: true,
             failed,
-            history_error: None,
+            history_error,
             files: made.iter().cloned().collect(),
             // 做好后草稿清空了，就当全部录完
             completed: if made.is_some() { (1..=used.iter().map(|(_, c)| c.len()).sum()).collect() } else { (1..=total).filter(|&i| piece_at(&draft, i).is_some_and(cmp::Piece::recorded)).collect() },
@@ -795,7 +801,7 @@ fn piece_at(d: &crate::compilation::Draft, i: usize) -> Option<&crate::compilati
 }
 
 /// 让录制用的游戏退出（导航栏的"退出"）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn quit_game() -> Result<(), String> {
     game::netcon::send_once(2121, "quit").map_err(|e| format!("{e:#}"))?;
     GAME_OPEN.store(false, Ordering::SeqCst);

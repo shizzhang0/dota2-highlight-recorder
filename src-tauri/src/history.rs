@@ -396,18 +396,19 @@ fn in_products(runs: &[&Run]) -> std::collections::HashSet<String> {
     out
 }
 
-/// 这场比赛这名玩家「推荐」做出来、文件还在的某种成品（`kind` 是 `clips::ProductKind::key`），最近做的那个
-/// （比赛页标"已生成"、点卡片播放用）。按种类找、不按文件名：文件名跟着界面语言变（2026-11-22 起）。
-/// 以前「拼成集锦」拼的合集记在 `compilation` 里，内容是当时勾的那几段，不算
-pub fn product_file(match_id: u64, player: usize, kind: &str) -> Option<PathBuf> {
-    let _g = LOCK.lock().unwrap();
-    load()
-        .into_iter()
-        .rev()
-        .filter(|r| r.match_id == match_id && r.player == player)
-        .flat_map(|r| r.products)
-        .find(|x| x.kind == kind && x.file.is_file())
-        .map(|x| x.file)
+/// 这场比赛这名玩家「推荐」做出来、文件还在的所有成品（`kind` -> 文件路径），每种取最近做的那个。
+/// 一次读盘供比赛页所有成品共用，避免按成品数重复读 `history.json`
+pub fn product_files(match_id: u64, player: usize) -> std::collections::HashMap<String, PathBuf> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = std::collections::HashMap::new();
+    for r in load().into_iter().rev().filter(|r| r.match_id == match_id && r.player == player) {
+        for x in r.products {
+            if !out.contains_key(&x.kind) && x.file.is_file() {
+                out.insert(x.kind, x.file);
+            }
+        }
+    }
+    out
 }
 
 /// 输出目录里还没被占用的自定义集锦名（不含扩展名）：`base`，有了就 `base_2`、`base_3`……（2026-11-22 起；
@@ -456,7 +457,7 @@ fn delete_video_at(history_path: &Path, match_id: u64, player: usize, path: Path
     store_to(history_path, &runs)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_video(match_id: u64, player: usize, path: PathBuf) -> Result<(), String> {
     let history_path = self::path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());

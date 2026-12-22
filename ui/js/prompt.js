@@ -26,6 +26,7 @@ async function start() {
   await loadLang(resolve(settings.language));
   $("yes").addEventListener("click", () => answer(true));
   $("no").addEventListener("click", () => answer(false));
+  window.__TAURI__.event.listen("language-changed", async (e) => { await loadLang(e.payload); });
   window.__TAURI__.event.listen("prompt-show", (e) => show(e.payload));
 }
 

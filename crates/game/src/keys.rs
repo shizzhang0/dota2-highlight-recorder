@@ -3,8 +3,6 @@
 //! 默认是数字键 1–9、0（`SpectatorCameraFocusPlayer1..10`）；用户改过就按改过的来。
 //! 键只能用 PostMessage 发单个键，带修饰键（Shift、Alt 等）的组合发不出去，碰到就报错让用户改回单键。
 
-use std::sync::OnceLock;
-
 use anyhow::{Result, anyhow};
 
 /// 键名（热键文件里的写法）→ 虚拟键码
@@ -99,9 +97,9 @@ pub fn fog(team: crate::spectator::Team) -> Result<u16> {
     }
 }
 
-/// 追踪玩家 `player`（0–9）用的虚拟键码。热键文件只读一次（游戏运行期间改热键要重新运行程序）
+/// 追踪玩家 `player`（0–9）用的虚拟键码。每次调用现读热键文件（小文件，不到 1ms），
+/// 长期运行的桌面应用里换 Steam 账号或在游戏里改完热键后不用重启软件
 pub fn focus_player(player: usize) -> Result<u16> {
-    static KEYS: OnceLock<Result<[u16; 10], String>> = OnceLock::new();
-    let keys = KEYS.get_or_init(load).as_ref().map_err(|e| anyhow!("{e}"))?;
+    let keys = load().map_err(|e| anyhow!("{e}"))?;
     keys.get(player).copied().ok_or_else(|| anyhow!("玩家序号 {player} 超出 0–9"))
 }

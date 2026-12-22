@@ -18,7 +18,8 @@ function saveView(v) {
 /** 删除录像前确认（一场或多场），返回是否点了删除 */
 function confirmDelete(dialog, ids) {
   return new Promise((resolve) => {
-    const done = (ok) => { dialog.close(); resolve(ok); };
+    const onCancel = () => resolve(false);
+    const done = (ok) => { dialog.removeEventListener("cancel", onCancel); dialog.close(); resolve(ok); };
     dialog.replaceChildren(
       el("h2", {}, ids.length === 1 ? t("home.delete.title", { id: ids[0] }) : t("home.delete.titleMany", { n: ids.length })),
       el("p", {}, t("home.delete.what")),
@@ -28,7 +29,8 @@ function confirmDelete(dialog, ids) {
         el("button", { type: "button", class: "primary", onclick: () => done(true) }, t("home.delete.ok")),
       ),
     );
-    dialog.addEventListener("cancel", () => resolve(false), { once: true });
+    dialog.addEventListener("cancel", onCancel, { once: true });
+    if (dialog.open) dialog.close();
     dialog.showModal();
   });
 }
