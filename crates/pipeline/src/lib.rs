@@ -367,7 +367,7 @@ fn quit_until_gone(host: &dyn Host, timeout: Duration) -> bool {
             return false;
         }
         if last_quit.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-            let _ = Netcon::connect(NETCON_PORT).and_then(|mut c| c.send("quit"));
+            let _ = game::netcon::send_once(NETCON_PORT, "quit");
             last_quit = Some(Instant::now());
         }
         if game::window::is_hung(w) {
@@ -398,7 +398,7 @@ fn restart_needed(host: &dyn Host, ask: Ask) -> Result<()> {
     if !host.confirm(&ask) {
         return Err(anyhow!("用户没同意重启游戏").context(Fail::RestartDeclined));
     }
-    Netcon::connect(NETCON_PORT)?.send("quit")?;
+    game::netcon::send_once(NETCON_PORT, "quit")?;
     wait_dota_gone(Duration::from_secs(60))
 }
 
@@ -725,6 +725,10 @@ fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut
     } else if let Ok(w) = game::window::dota_window() {
         game::window::restore(w);
     }
+    // 先释放控制台和 GSI 监听：关掉 console.log 句柄（否则下面 remove_dir_all 在 Windows 上删不掉），
+    // 也别在 ffmpeg 合成期间一直占着端口和后台线程
+    drop(s);
+    drop(rx);
     match (&result, &restored) {
         // 合集有没录成的场次时留着排查用的日志
         (Ok(_), Ok(())) if done.failed.is_empty() => {
@@ -1130,11 +1134,16 @@ fn record_span(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<Pat
 fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf> {
     let start = (from - LEAD).max(rec.first);
     let end = to.min(rec.last);
+    if !(end > start && end > from) {
+        bail!("片段起止时间无效（{from:.2}–{to:.2}）");
+    }
     seek(rec, s, start)?;
     let (t0, t1) = (rec.r.tick_at(start).context("超出录像范围")?, rec.r.tick_at(end).context("超出录像范围")?);
+    let ticks = t1.checked_sub(t0).filter(|&n| n > 0).context("片段范围为空")?;
     let frames = |ticks: u32| (ticks as f32 / TICKS_PER_SECOND * FPS as f32).round() as u32;
-    let expected = frames(t1 - t0);
-    let skip = ((from.max(start) - start) * FPS as f32).round() as u32;
+    let expected = frames(ticks);
+    let skip = ((from.max(start) - start).max(0.0) * FPS as f32).round() as u32;
+    let keep = expected.checked_sub(skip).filter(|&n| n > 0).context("片段太短，无法录制")?;
     rec.seq += 1;
     let prefix = format!("{MOVIE_PREFIX}{}_{}", rec.r.match_id, rec.seq);
     let video = rec.tmp.join(format!("{prefix}.mp4"));
@@ -1145,11 +1154,11 @@ fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf
         // （2026-11-09 实测：终点算成"已经过了"，立刻暂停，偶尔压过随后的 demo_resume，整段录成静止画面）。
         // 段长靠数帧控制，到数就 endmovie、暂停，多出的帧丢掉，用不着它
         s.con().send("demo_resume")?;
-        rec.host.event(Event::SegmentStarted { from, to: end, frames: expected - skip });
+        rec.host.event(Event::SegmentStarted { from, to: end, frames: keep });
         window_state(rec, "开录");
         let started = Instant::now();
-        // 正常是实时的 0.5–0.8 倍；按 0.1 倍算还没录完就当卡住了
-        let timeout = Duration::from_secs_f32((end - start) / 0.1 + 60.0);
+        // 正常是实时的 0.5–0.8 倍；按 0.1 倍算还没录完就当卡住了（按实际应录帧数算，含比赛暂停）
+        let timeout = Duration::from_secs_f32((expected as f32 / FPS as f32) / 0.1 + 60.0);
         let mut reported = Instant::now();
         let mut enc: Option<Encoder> = None;
         let mut dark = Vec::new();
@@ -1184,7 +1193,7 @@ fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf
             };
             e.write(&frame.bgra).context(Fail::Encode)?;
             if reported.elapsed() > Duration::from_millis(500) {
-                rec.host.event(Event::SegmentProgress { frames: n + 1 - skip, total: expected - skip });
+                rec.host.event(Event::SegmentProgress { frames: n + 1 - skip, total: keep });
                 reported = Instant::now();
             }
         }
@@ -1197,19 +1206,21 @@ fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf
         let part = rec.tmp.join(format!("{prefix}_av.mp4"));
         rec.ff.mux_audio(&video, &movie.wav(), skip as f32 / FPS as f32, &part).context(Fail::Encode)?;
         let secs = media::mp4_duration(&part)?;
-        let planned = (end - from) as f64;
+        // 按实际应录帧数核对：片段里若有游戏暂停，`t1 - t0` 包含暂停 tick，成片会比游戏时钟 `end - from` 长
+        let planned = keep as f64 / FPS as f64;
         if (secs - planned).abs() > DURATION_TOLERANCE {
             let _ = std::fs::remove_file(&part);
             bail!("录出来 {secs:.1} 秒，计划 {planned:.1} 秒");
         }
-        rec.game_secs += (end - start).max(0.0);
+        rec.game_secs += expected as f32 / FPS as f32;
         rec.wall_secs += wall;
         rec.host.event(Event::SegmentDone { from, to: end, secs, wall_secs: wall });
         Ok(part)
     })();
 
     if result.is_err() {
-        // 中途放弃：停掉录制、暂停回放（编码进程在 Encoder 被丢掉时就结束了）
+        // 中途放弃：等 endmovie 真正写完再删帧，免得取消标记让 wait_for 立刻返回、Windows 删不掉占用中的文件
+        let _hold = cancel::hold();
         if !movie.ended() {
             let _ = movie.end(s.con());
         }

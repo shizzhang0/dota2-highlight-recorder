@@ -14,14 +14,16 @@ const MAX_SECS = 300;
 
 /** 合集页。`nav`：openMatch、cmpChanged(草稿)（右上角的「待录合集」）、recordCompilation({ camera, onlyRecorded })、dialog */
 export async function showCompile(view, nav) {
+  const alive = nav?.alive ?? (() => true);
   view.replaceChildren(el("div", { class: "loading" }, "…"));
   let draft;
   try {
     draft = await api.compilationDraft();
   } catch (e) {
-    view.replaceChildren(el("div", { class: "card error" }, e.message));
+    if (alive()) view.replaceChildren(el("div", { class: "card error" }, e.message));
     return;
   }
+  if (!alive()) return;
   // 镜头：对整个合集生效，记住上次选的（开始录制时存进设置），和比赛页一样
   const cameras = ["hero_chase", "player_view"];
   let cameraValue = settings.camera === "player_view" ? "player_view" : "hero_chase";

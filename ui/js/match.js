@@ -13,7 +13,7 @@ const MODES = ["rec", "custom"];
 
 /** 录像不在本地时的比赛页（2026-11-20 起；原来只有一行红字「本地没有这场录像：路径」）：
  * 说明一下、给「重新下载录像」，边下边显示进度（和本地录像页同一套下载），下好了 `reopen` 打开比赛页；下不了说清楚原因 */
-function showMissing(view, matchId, { back, backLabel, reopen }) {
+function showMissing(view, matchId, { back, backLabel, reopen, alive = () => true }) {
   const title = el("div", { class: "missing-title" }, t("match.missing.title"));
   const what = el("div", { class: "muted" }, t("match.missing.what"));
   const fill = el("div", { class: "bar-fill" });
@@ -49,10 +49,10 @@ function showMissing(view, matchId, { back, backLabel, reopen }) {
     try {
       await api.downloadReplay(matchId);
       off();
-      reopen();
+      if (alive()) reopen();
     } catch (e) {
       off();
-      idle(e?.kind === "cancelled" ? undefined : downloadError(e, matchId));
+      if (alive()) idle(e?.kind === "cancelled" ? undefined : downloadError(e, matchId));
     }
   });
   view.replaceChildren(
@@ -69,20 +69,24 @@ const PLAY_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="
  * 选好玩家，勾上上次录的片段（到「自定义」）或成品（到「推荐」）。镜头、拼成集锦本来就记着上次的 */
 /** `back` / `backLabel`：左上角的返回，从哪进来回哪（本地录像或已录视频） */
 export async function showMatch(view, matchId, opts) {
-  const { back, backLabel, record, player: wanted, preselect, preselectProducts, compile, cmpChanged } = opts;
+  const { back, backLabel, record, player: wanted, preselect, preselectProducts, compile, cmpChanged, alive = () => true } = opts;
   // 录像不在本地了（已录视频、重新录点进来，录像已经删了）：说明情况，给「重新下载录像」，下好了再打开
   if (!(await api.hasReplay(matchId).catch(() => true))) {
-    showMissing(view, matchId, { back, backLabel, reopen: () => showMatch(view, matchId, opts) });
+    if (!alive()) return;
+    showMissing(view, matchId, { back, backLabel, alive, reopen: () => showMatch(view, matchId, opts) });
     return;
   }
+  if (!alive()) return;
   view.replaceChildren(el("div", { class: "loading" }, t("match.parsing")));
   let info;
   try {
     info = await api.openMatch(matchId);
   } catch (e) {
+    if (!alive()) return;
     view.replaceChildren(el("button", { type: "button", class: "back", onclick: back }, backLabel), el("div", { class: "card error" }, e.message));
     return;
   }
+  if (!alive()) return;
 
   let player = info.players.some((p) => p.id === wanted) ? wanted : info.me ?? info.players[0].id;
   // 带过来的片段只在第一次算计划时用；规则改过的话可能对不上，提示一句
@@ -143,7 +147,11 @@ export async function showMatch(view, matchId, opts) {
     }
     renderClips();
   });
-  api.compilationDraft().then((d) => { syncCmp(d); if (clips.length) renderClips(); }).catch(() => {});
+  api.compilationDraft().then((d) => {
+    if (!alive()) return;
+    syncCmp(d);
+    if (clips.length) renderClips();
+  }).catch(() => {});
   // 快速勾选：一类一个按钮，点了勾上这一类的全部片段（都勾着时再点就取消）。数量为 0 的不显示
   const chipsBox = el("div", { class: "chips" });
   // 拼成集锦：选了 2 段以上才出现，后面是按内容起的名字；记住上次的选择（开始录制时存进设置）
@@ -461,17 +469,32 @@ export async function showMatch(view, matchId, opts) {
     renderSummary();
   }
 
+  // 递增序号：快速切换英雄时忽略已过期的 api.plan 返回，防止英雄与片段列表错位
+  let planSeq = 0;
+
   async function replan() {
+    const seq = ++planSeq;
+    let planError = null;
     try {
-      ({ clips, products } = await api.plan(matchId, player, settings.rules, resolve(settings.language)));
+      const res = await api.plan(matchId, player, settings.rules, resolve(settings.language));
+      if (seq !== planSeq || !alive()) return;
+      ({ clips, products } = res);
     } catch (e) {
-      clipsBox.replaceChildren(el("p", { class: "error" }, e.message));
+      if (seq !== planSeq || !alive()) return;
+      planError = e.message;
       clips = [];
       products = [];
     }
     // 默认一个都不勾，用户自己挑
     picked = new Set();
     chosen = new Set();
+    if (planError) {
+      preselectNote.hidden = true;
+      renderClips();
+      // renderClips 在 clips 为空时会清空 clipsBox，错误信息放它后面才不会被抹掉
+      clipsBox.replaceChildren(el("p", { class: "error" }, planError));
+      return;
+    }
     if (pendingProducts) {
       const found = products.filter((x) => pendingProducts.has(x.id));
       chosen = new Set(found.map((x) => x.id));

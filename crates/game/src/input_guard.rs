@@ -15,6 +15,7 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -26,10 +27,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED,
-    LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
+    LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WindowFromPoint,
 };
+
+/// 是否已经有拦截线程在跑（同时只允许一个 Guard）
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 游戏窗口句柄（开始拦截时找到的）
 static DOTA: AtomicIsize = AtomicIsize::new(0);
@@ -132,12 +137,25 @@ pub fn retarget() {
 }
 
 pub fn start() -> Result<Guard> {
-    let window = crate::window::dota_window()?;
+    if ACTIVE.swap(true, Ordering::SeqCst) {
+        return Err(anyhow!("输入拦截已经在运行"));
+    }
+    let window = match crate::window::dota_window() {
+        Ok(w) => w,
+        Err(e) => {
+            ACTIVE.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
     DOTA.store(window.0 as isize, Ordering::SeqCst);
     BLOCKED.store(0, Ordering::SeqCst);
     KEYS_HELD.iter().chain(&BUTTONS_HELD).for_each(|k| k.store(false, Ordering::SeqCst));
     let (tx, rx) = mpsc::channel();
     let thread = std::thread::spawn(move || unsafe {
+        let mut msg = MSG::default();
+        // 先强制创建本线程的消息队列，再通知调用方；否则调用方在进入 GetMessageW 之前就 drop Guard 时，
+        // PostThreadMessageW(WM_QUIT) 会失败，导致 GetMessageW 和 join 永久死锁
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let module = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
@@ -149,7 +167,6 @@ pub fn start() -> Result<Guard> {
         let _ = tx.send(ready);
         if !failed {
             // 低级钩子靠这个线程的消息循环送达；GetMessage 收到 WM_QUIT 返回 0，出错返回 -1
-            let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
         }
         if let Ok(h) = mouse {
@@ -159,19 +176,33 @@ pub fn start() -> Result<Guard> {
             let _ = UnhookWindowsHookEx(h);
         }
     });
-    let thread_id = rx.recv().map_err(|_| anyhow!("拦截输入的线程没起来"))??;
-    Ok(Guard { thread_id, thread: Some(thread) })
+    match rx.recv().map_err(|_| anyhow!("拦截输入的线程没起来")).and_then(|r| r) {
+        Ok(thread_id) => Ok(Guard { thread_id, thread: Some(thread) }),
+        Err(e) => {
+            let _ = thread.join();
+            DOTA.store(0, Ordering::SeqCst);
+            ACTIVE.store(false, Ordering::SeqCst);
+            Err(e)
+        }
+    }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        for _ in 0..20 {
+            if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+                break;
+            }
+            if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
         // 不拦了：`retarget` 就什么都不做
         DOTA.store(0, Ordering::SeqCst);
+        ACTIVE.store(false, Ordering::SeqCst);
     }
 }

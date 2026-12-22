@@ -5,16 +5,40 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+/// 发一条不需要读回应的控制台命令（例如 `quit`），不启动后台读线程
+pub fn send_once(port: u16, command: &str) -> Result<()> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .with_context(|| format!("连不上游戏控制台 127.0.0.1:{port}，游戏是否带 -netconport {port} 启动？"))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream.write_all(command.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
 pub struct Netcon {
     stream: TcpStream,
     lines: Receiver<String>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Drop for Netcon {
+    fn drop(&mut self) {
+        // 关闭连接让后台读线程立刻退出并释放 console.log 文件句柄（Windows 下未关闭的文件会挡住目录清理）
+        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(t) = self.reader.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Netcon {
@@ -34,7 +58,7 @@ impl Netcon {
         let reader = BufReader::new(stream.try_clone()?);
         let (tx, lines) = mpsc::channel();
         let started = Instant::now();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 if let Some(f) = log.as_mut() {
@@ -45,7 +69,7 @@ impl Netcon {
                 }
             }
         });
-        Ok(Self { stream, lines })
+        Ok(Self { stream, lines, reader: Some(reader) })
     }
 
     pub fn send(&mut self, command: &str) -> Result<()> {

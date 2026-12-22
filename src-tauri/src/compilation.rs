@@ -138,8 +138,17 @@ fn path(name: &str) -> Option<PathBuf> {
     std::env::var("APPDATA").ok().map(|d| PathBuf::from(d).join(r"dota2-highlight-recorder").join(name))
 }
 
+fn read_json_strict<T: Default + for<'de> Deserialize<'de>>(name: &str) -> Result<T, String> {
+    let p = path(name).ok_or_else(|| crate::uierr::key("err.noAppData"))?;
+    match std::fs::read_to_string(&p) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| crate::uierr::detail("err.saveCompilation", format!("{}: {e}", p.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(crate::uierr::detail("err.saveCompilation", format!("{}: {e}", p.display()))),
+    }
+}
+
 pub fn load() -> Draft {
-    path("compilation.json").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    read_json_strict("compilation.json").unwrap_or_default()
 }
 
 fn write_json(name: &str, value: &impl Serialize) -> Result<(), String> {
@@ -161,11 +170,11 @@ pub fn parts_dir(out_dir: &Path) -> PathBuf {
 
 /// 改草稿：加锁、读出来、改、写回，返回给界面的样子。录合集时不让改
 fn edit(f: impl FnOnce(&mut Draft) -> Result<(), String>) -> Result<DraftView, String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if RECORDING.load(Ordering::SeqCst) {
         return Err(crate::uierr::key("err.compilationBusy"));
     }
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut d = load();
+    let mut d: Draft = read_json_strict("compilation.json")?;
     f(&mut d)?;
     d.groups.retain(|g| !g.clips.is_empty());
     write_json("compilation.json", &d)?;
@@ -175,7 +184,13 @@ fn edit(f: impl FnOnce(&mut Draft) -> Result<(), String>) -> Result<DraftView, S
 /// 录合集的线程写回录好的片段：`done` 是（比赛, 玩家, 片段开始时间, 文件）
 pub fn set_files(done: &[(u64, usize, f32, PathBuf)]) {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut d = load();
+    let mut d: Draft = match read_json_strict("compilation.json") {
+        Ok(d) => d,
+        Err(e) => {
+            pipeline::applog::write("录制", &format!("读合集草稿失败，跳过写回避免覆盖：{e}"));
+            return;
+        }
+    };
     for (match_id, player, start, file) in done {
         if let Some(p) = d.groups.iter_mut().filter(|g| g.is(*match_id, *player)).flat_map(|g| g.clips.iter_mut()).find(|p| p.same(*start)) {
             p.file = Some(file.clone());
@@ -489,13 +504,13 @@ impl MadeMatch {
 }
 
 fn load_made() -> Vec<Made> {
-    path("compilations.json").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    read_json_strict("compilations.json").unwrap_or_default()
 }
 
 /// 记下做好的合集
 pub fn add_made(m: Made) -> Result<(), String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load_made();
+    let mut all: Vec<Made> = read_json_strict("compilations.json")?;
     all.push(m);
     write_json("compilations.json", &all)
 }
@@ -573,10 +588,10 @@ pub fn compilations() -> Vec<MadeView> {
 #[tauri::command]
 pub fn delete_compilation(path: PathBuf) -> Result<(), String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<Made> = read_json_strict("compilations.json")?;
     if path.is_file() {
         crate::history::recycle(std::slice::from_ref(&path))?;
     }
-    let mut all = load_made();
     all.retain(|m| m.file != path);
     write_json("compilations.json", &all)
 }
