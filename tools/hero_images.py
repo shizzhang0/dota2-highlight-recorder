@@ -52,8 +52,10 @@ def fetch(url):
 
 
 def main():
-    # 控制台不一定是 UTF-8（Git Bash 下是 cp1252），最后打印中文汇总会崩（2026-12-11）
-    sys.stdout.reconfigure(encoding="utf-8")
+    # 控制台不一定是 UTF-8（Git Bash 下是 cp1252），stdout/stderr 都重配，免得中文日志或报错崩掉
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, "reconfigure"):
+            s.reconfigure(encoding="utf-8")
     redo = "--all" in sys.argv[1:]
     exe = ffmpeg()
     ids = hero_ids()
@@ -71,7 +73,13 @@ def main():
                     continue
                 src.write_bytes(data)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run([str(exe), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), *args, str(dest)], check=True)
+                tmp_out = dest.with_suffix(".tmp.webp")
+                try:
+                    subprocess.run([str(exe), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), *args, str(tmp_out)], check=True)
+                    os.replace(tmp_out, dest)
+                except BaseException:
+                    tmp_out.unlink(missing_ok=True)
+                    raise
                 made += 1
     total = sum(f.stat().st_size for f in OUT.rglob("*.webp"))
     print(f"{len(ids)} 个英雄，新做 {made} 张；ui/img/heroes 共 {len(list(OUT.rglob('*.webp')))} 张，{total / 1048576:.1f} MB")

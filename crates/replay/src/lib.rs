@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -112,12 +114,24 @@ impl Replay {
         s.max.get(player).copied().filter(|&m| m > 0)
     }
 
-    /// 游戏时钟 t 秒（号角为 0）对应的录像 tick，可直接用于 `demo_gototick`。超出录像范围时为 None
+    /// 游戏时钟 t 秒（号角为 0）对应的录像 tick，可直接用于 `demo_gototick`。超出录像范围或非有限值时为 None
     pub fn tick_at(&self, t: f32) -> Option<u32> {
+        if !t.is_finite() {
+            return None;
+        }
         let i = self.clock.partition_point(|s| s.game_time < t);
         let s = self.clock.get(i)?;
+        // 相邻采样点之间若包含暂停，直接从右侧往回推会落进暂停段；改从左侧顺推并钳位在 [prev.tick, s.tick]
+        if let Some(prev) = i.checked_sub(1).and_then(|j| self.clock.get(j)) {
+            let dt = s.game_time - prev.game_time;
+            let dticks = s.tick.saturating_sub(prev.tick) as f32;
+            if dt > 0.0 && dticks > dt * TICKS_PER_SECOND * 1.5 {
+                let fwd = ((t - prev.game_time).max(0.0) * TICKS_PER_SECOND).round() as u32;
+                return Some(prev.tick.saturating_add(fwd).min(s.tick));
+            }
+        }
         // 采样点之间按每秒 30 tick 往回推
-        let back = ((s.game_time - t) * TICKS_PER_SECOND).round() as u32;
+        let back = ((s.game_time - t).max(0.0) * TICKS_PER_SECOND).round() as u32;
         Some(s.tick.saturating_sub(back))
     }
 
@@ -214,13 +228,22 @@ fn players_of(dota: &source2_demo::proto::c_game_info::CDotaGameInfo) -> Vec<Pla
 pub fn parse(path: impl AsRef<Path>) -> Result<Replay> {
     let path = path.as_ref();
     let file = File::open(path).with_context(|| format!("打不开录像 {}", path.display()))?;
-    let mut build = 0u32;
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Replay> {
+    let captured_build = Arc::new(AtomicU32::new(0));
+    let result = parse_guarded(captured_build.clone(), || -> Result<Replay> {
         let mut parser = Parser::from_reader(BufReader::new(file))?;
-        let r = parse_with(&mut parser);
-        build = parser.context().game_build();
+        let r = parse_with(&mut parser, captured_build.clone());
+        let b = parser.context().game_build();
+        if b > 0 {
+            captured_build.store(b, Ordering::Relaxed);
+        }
         r.and_then(|r| sanity_check(&r).map(|()| r))
-    })) {
+    });
+    wrap_parse_error(result, captured_build.load(Ordering::Relaxed), path)
+}
+
+fn parse_guarded<T>(captured_build: Arc<AtomicU32>, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _ = &captured_build;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         Ok(r) => r,
         Err(p) => {
             let msg = p
@@ -230,7 +253,10 @@ pub fn parse(path: impl AsRef<Path>) -> Result<Replay> {
                 .unwrap_or("内部异常");
             Err(anyhow::anyhow!("解析录像时出错：{msg}"))
         }
-    };
+    }
+}
+
+fn wrap_parse_error<T>(result: Result<T>, build: u32, path: &Path) -> Result<T> {
     result.map_err(|e| {
         if build > VERIFIED_GAME_BUILD {
             e.context(NewerReplay { build })
@@ -268,7 +294,10 @@ fn sanity_check(r: &Replay) -> Result<()> {
     Ok(())
 }
 
-fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufReader<File>>>) -> Result<Replay> {
+fn parse_with(
+    parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufReader<File>>>,
+    captured_build: Arc<AtomicU32>,
+) -> Result<Replay> {
     let info = parser.replay_info().clone();
     let playback_ticks = info.playback_ticks();
     let Some(dota) = info.game_info.and_then(|g| g.dota) else {
@@ -277,7 +306,17 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
     let players = players_of(&dota);
 
     let collector = parser.register_observer::<Collector>();
-    collector.borrow_mut().score = vec![Score::default(); players.len()];
+    {
+        let mut col = collector.borrow_mut();
+        col.score = vec![Score::default(); players.len()];
+        col.build = Some(captured_build);
+        col.by_hero = players
+            .iter()
+            .filter(|p| !p.hero.is_empty())
+            .map(|p| (p.hero.clone(), p.player_id))
+            .collect();
+        col.teams = players.iter().map(|p| p.team).collect();
+    }
     parser.run_to_end()?;
     let mut c = collector.take();
     let game_build = parser.context().game_build();
@@ -285,40 +324,50 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
     let Some(game_start_time) = c.game_start_time else {
         bail!("录像里找不到开局时间，可能不完整");
     };
-    let by_hero: HashMap<&str, usize> = players.iter().map(|p| (p.hero.as_str(), p.player_id)).collect();
+    let by_hero: HashMap<&str, usize> = players.iter().filter(|p| !p.hero.is_empty()).map(|p| (p.hero.as_str(), p.player_id)).collect();
     let player_of = |unit: &str| by_hero.get(unit).copied();
     let clock = |t: f32| t - game_start_time;
+
+    // 先构建伤害与控制时间线，供同 tick 多人阵亡时更准确地归属助攻
+    let mut damage: Vec<Damage> = c
+        .damage
+        .into_iter()
+        .map(|d| Damage {
+            tick: d.tick,
+            game_time: clock(d.timestamp),
+            attacker: d.attacker,
+            target: d.target,
+            value: d.value,
+            target_health: d.health,
+            via_source: d.via_source,
+        })
+        .collect();
+    damage.sort_by(|a, b| a.game_time.total_cmp(&b.game_time));
+
+    let mut disables: Vec<Disable> = c
+        .disables
+        .into_iter()
+        .map(|d| Disable { tick: d.tick, game_time: clock(d.timestamp), attacker: d.attacker, target: d.target })
+        .collect();
+    disables.sort_by(|a, b| a.game_time.total_cmp(&b.game_time));
 
     let mut kills = Vec::new();
     let mut multi_kills = Vec::new();
     let mut kill_streaks = Vec::new();
+    let mut deaths = Vec::new();
     for e in c.entries {
         match e.kind {
             RawKind::Death { victim, attacker } => {
                 let Some(victim) = player_of(&victim) else { continue };
                 let team = players[victim].team;
-                // 战斗日志推断不出记功：塔杀可能记给附近的敌方英雄，播报里的人也未必记功，
-                // 所以以同一 tick 计分板上击杀、助攻计数的增加为准。
-                // 同一 tick 可能有两名敌方英雄各自拿到击杀：每次死亡最多只扣减 1 个玩家的击杀数（优先匹配致死英雄），
-                // 避免把同 tick 其他击杀者的功劳也一并吞掉
                 let killer = claim_kill(&mut c.score_changes, &players, e.tick, team, player_of(&attacker));
-                let mut assists = Vec::new();
-                for ch in c.score_changes.iter_mut() {
-                    if ch.tick != e.tick || players[ch.player].team == team {
-                        continue;
-                    }
-                    if ch.assists > 0 {
-                        ch.assists -= 1;
-                        assists.push(ch.player);
-                    }
-                }
-                kills.push(Kill {
+                deaths.push(Kill {
                     tick: e.tick,
                     game_time: clock(e.timestamp),
                     victim,
                     killer,
                     killer_unit: attacker,
-                    assists,
+                    assists: Vec::new(),
                 });
             }
             RawKind::MultiKill { attacker, count } => {
@@ -331,44 +380,17 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
             }
         }
     }
+    assign_assists(&mut deaths, &mut c.score_changes, &players, &damage, &disables);
+    kills.extend(deaths);
 
-    // 英雄之间的伤害：攻击方先认 attacker（英雄本体或它的幻象），认不出再认 damage source（召唤物的主人）
-    let mut damage: Vec<Damage> = c
-        .damage
-        .into_iter()
-        .filter_map(|d| {
-            let target = player_of(&d.target)?;
-            let (attacker, via_source) = match player_of(&d.attacker) {
-                Some(p) => (p, false),
-                None => (player_of(&d.source)?, true),
-            };
-            Some(Damage { tick: d.tick, game_time: clock(d.timestamp), attacker, target, value: d.value, target_health: d.health, via_source })
-        })
-        .collect();
-    damage.sort_by(|a, b| a.game_time.total_cmp(&b.game_time));
-
-    let mut disables: Vec<Disable> = c
-        .disables
-        .into_iter()
-        .filter_map(|d| {
-            let (attacker, target) = (player_of(&d.attacker)?, player_of(&d.target)?);
-            (players[attacker].team != players[target].team).then(|| Disable { tick: d.tick, game_time: clock(d.timestamp), attacker, target })
-        })
-        .collect();
-    disables.sort_by(|a, b| a.game_time.total_cmp(&b.game_time));
-
-    // 聊天播报只有 tick，用时钟采样换成游戏时钟
-    let time_at = |tick: u32| -> f32 {
-        let i = c.clock.partition_point(|s| s.tick <= tick);
-        c.clock.get(i.saturating_sub(1)).map_or(0.0, |s| s.game_time + tick.saturating_sub(s.tick) as f32 / TICKS_PER_SECOND)
-    };
-    let roshan_kills = c.roshan_kills.iter().map(|&t| time_at(t)).collect();
+    // 聊天播报只有 tick，用时钟采样换成游戏时钟（号角前使用有符号差值保留负时间）
+    let roshan_kills = c.roshan_kills.iter().map(|&t| time_at(&c.clock, t)).collect();
     let aegis_steals = c
         .aegis_steals
         .iter()
         .filter_map(|&(tick, player)| {
             let player = usize::try_from(player).ok().filter(|&p| p < players.len())?;
-            Some(AegisSteal { tick, game_time: time_at(tick), player })
+            Some(AegisSteal { tick, game_time: time_at(&c.clock, tick), player })
         })
         .collect();
 
@@ -393,8 +415,56 @@ fn parse_with(parser: &mut Parser<'_, source2_demo::reader::SeekableReader<BufRe
     })
 }
 
+fn time_at(clock: &[ClockSample], tick: u32) -> f32 {
+    let i = clock.partition_point(|s| s.tick <= tick);
+    let sample = if i > 0 { clock.get(i - 1) } else { clock.first() };
+    sample.map_or(0.0, |s| s.game_time + (tick as i64 - s.tick as i64) as f32 / TICKS_PER_SECOND)
+}
+
+const KILL_PROPS: [&str; 10] = [
+    "m_vecPlayerTeamData.0000.m_iKills",
+    "m_vecPlayerTeamData.0001.m_iKills",
+    "m_vecPlayerTeamData.0002.m_iKills",
+    "m_vecPlayerTeamData.0003.m_iKills",
+    "m_vecPlayerTeamData.0004.m_iKills",
+    "m_vecPlayerTeamData.0005.m_iKills",
+    "m_vecPlayerTeamData.0006.m_iKills",
+    "m_vecPlayerTeamData.0007.m_iKills",
+    "m_vecPlayerTeamData.0008.m_iKills",
+    "m_vecPlayerTeamData.0009.m_iKills",
+];
+
+const ASSIST_PROPS: [&str; 10] = [
+    "m_vecPlayerTeamData.0000.m_iAssists",
+    "m_vecPlayerTeamData.0001.m_iAssists",
+    "m_vecPlayerTeamData.0002.m_iAssists",
+    "m_vecPlayerTeamData.0003.m_iAssists",
+    "m_vecPlayerTeamData.0004.m_iAssists",
+    "m_vecPlayerTeamData.0005.m_iAssists",
+    "m_vecPlayerTeamData.0006.m_iAssists",
+    "m_vecPlayerTeamData.0007.m_iAssists",
+    "m_vecPlayerTeamData.0008.m_iAssists",
+    "m_vecPlayerTeamData.0009.m_iAssists",
+];
+
+const HERO_HANDLE_PROPS: [&str; 10] = [
+    "m_vecPlayerTeamData.0000.m_hSelectedHero",
+    "m_vecPlayerTeamData.0001.m_hSelectedHero",
+    "m_vecPlayerTeamData.0002.m_hSelectedHero",
+    "m_vecPlayerTeamData.0003.m_hSelectedHero",
+    "m_vecPlayerTeamData.0004.m_hSelectedHero",
+    "m_vecPlayerTeamData.0005.m_hSelectedHero",
+    "m_vecPlayerTeamData.0006.m_hSelectedHero",
+    "m_vecPlayerTeamData.0007.m_hSelectedHero",
+    "m_vecPlayerTeamData.0008.m_hSelectedHero",
+    "m_vecPlayerTeamData.0009.m_hSelectedHero",
+];
+
 #[derive(Default)]
 struct Collector {
+    build: Option<Arc<AtomicU32>>,
+    by_hero: HashMap<String, usize>,
+    teams: Vec<i32>,
     game_start_time: Option<f32>,
     /// 开局号角那一刻读的比赛类型
     lobby_type: Option<u32>,
@@ -415,11 +485,11 @@ struct Collector {
 struct RawDamage {
     tick: u32,
     timestamp: f32,
-    attacker: String,
-    source: String,
-    target: String,
+    attacker: usize,
+    target: usize,
     value: u32,
     health: i32,
+    via_source: bool,
 }
 
 /// 不算"控制"的效果：被动或附带的击晕、击退，不是有意控人（2026-11-16 把 15 场录像里出现过的 48 种控制效果过了一遍，用户定排除被动击晕）
@@ -446,8 +516,21 @@ const MINI_STUN: f32 = 1.0;
 struct RawDisable {
     tick: u32,
     timestamp: f32,
-    attacker: String,
-    target: String,
+    attacker: usize,
+    target: usize,
+}
+
+impl Collector {
+    fn capture_build(&self, ctx: &Context) {
+        if let Some(slot) = &self.build
+            && slot.load(Ordering::Relaxed) == 0
+        {
+            let b = ctx.game_build();
+            if b > 0 {
+                slot.store(b, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -481,6 +564,7 @@ enum RawKind {
 impl Collector {
     #[on_tick_start]
     fn on_tick_start(&mut self, ctx: &Context) -> ObserverResult {
+        self.capture_build(ctx);
         let Ok(rules) = ctx.entities().get_by_class_name("CDOTAGamerulesProxy") else {
             return Ok(());
         };
@@ -525,6 +609,7 @@ impl Collector {
 
     #[on_tick_end]
     fn on_tick_end(&mut self, ctx: &Context) -> ObserverResult {
+        self.capture_build(ctx);
         let Ok(pr) = ctx.entities().get_by_class_name("CDOTA_PlayerResource") else {
             return Ok(());
         };
@@ -532,7 +617,10 @@ impl Collector {
         if self.clock.len() > self.max_health.len() {
             let max = (0..self.score.len())
                 .map(|i| {
-                    let hero: Option<u32> = try_property!(pr, u32, "m_vecPlayerTeamData.{i:04}.m_hSelectedHero");
+                    let hero: Option<u32> = match HERO_HANDLE_PROPS.get(i) {
+                        Some(&prop) => pr.get_property(prop).ok().and_then(|v| v.try_into().ok()),
+                        None => try_property!(pr, u32, "m_vecPlayerTeamData.{i:04}.m_hSelectedHero"),
+                    };
                     hero.and_then(|h| ctx.entities().get_by_handle(h as usize).ok())
                         .and_then(|e| try_property!(e, i32, "m_iMaxHealth"))
                         .unwrap_or(0)
@@ -541,10 +629,15 @@ impl Collector {
             self.max_health.push(MaxHealthSample { tick: ctx.tick(), max });
         }
         for (i, old) in self.score.iter_mut().enumerate() {
-            let now = Score {
-                kills: try_property!(pr, "m_vecPlayerTeamData.{i:04}.m_iKills").unwrap_or(old.kills),
-                assists: try_property!(pr, "m_vecPlayerTeamData.{i:04}.m_iAssists").unwrap_or(old.assists),
+            let kills: Option<i32> = match KILL_PROPS.get(i) {
+                Some(&prop) => pr.get_property(prop).ok().and_then(|v| v.try_into().ok()),
+                None => try_property!(pr, i32, "m_vecPlayerTeamData.{i:04}.m_iKills"),
             };
+            let assists: Option<i32> = match ASSIST_PROPS.get(i) {
+                Some(&prop) => pr.get_property(prop).ok().and_then(|v| v.try_into().ok()),
+                None => try_property!(pr, i32, "m_vecPlayerTeamData.{i:04}.m_iAssists"),
+            };
+            let now = Score { kills: kills.unwrap_or(old.kills), assists: assists.unwrap_or(old.assists) };
             if now != *old {
                 self.score_changes.push(ScoreChange {
                     tick: ctx.tick(),
@@ -560,20 +653,32 @@ impl Collector {
 
     #[on_combat_log]
     fn on_combat_log(&mut self, ctx: &Context, cle: &CombatLogEntry) -> ObserverResult {
+        self.capture_build(ctx);
         let name = |r: Result<&str, _>| r.unwrap_or_default().to_string();
         let kind = match cle.r#type() {
             DotaCombatlogTypes::DotaCombatlogDamage => {
-                // 只要打在英雄真身上的伤害
+                // 只要打在英雄真身上的伤害；攻击方先认 attacker，认不出再认 damage source（召唤物的主人）
                 if cle.is_target_hero().unwrap_or(false) && !cle.is_target_illusion().unwrap_or(false) {
-                    self.damage.push(RawDamage {
-                        tick: ctx.tick(),
-                        timestamp: cle.timestamp().unwrap_or_default(),
-                        attacker: name(cle.attacker_name()),
-                        source: name(cle.damage_source_name()),
-                        target: name(cle.target_name()),
-                        value: cle.value().unwrap_or_default(),
-                        health: cle.health().unwrap_or_default(),
-                    });
+                    let target = cle.target_name().ok().and_then(|s| self.by_hero.get(s).copied());
+                    if let Some(target) = target {
+                        let resolved = cle
+                            .attacker_name()
+                            .ok()
+                            .and_then(|s| self.by_hero.get(s).copied())
+                            .map(|p| (p, false))
+                            .or_else(|| cle.damage_source_name().ok().and_then(|s| self.by_hero.get(s).copied()).map(|p| (p, true)));
+                        if let Some((attacker, via_source)) = resolved {
+                            self.damage.push(RawDamage {
+                                tick: ctx.tick(),
+                                timestamp: cle.timestamp().unwrap_or_default(),
+                                attacker,
+                                target,
+                                value: cle.value().unwrap_or_default(),
+                                health: cle.health().unwrap_or_default(),
+                                via_source,
+                            });
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -585,12 +690,20 @@ impl Collector {
                 let stun = cle.stun_duration().unwrap_or(0.0);
                 let mini = inflictor == "modifier_stunned" && stun < MINI_STUN;
                 let disable = ((stun > 0.0 && !mini) || cle.root_modifier().unwrap_or(false)) && !PASSIVE_DISABLES.contains(&inflictor);
-                if hero_target && disable && cle.is_attacker_hero().unwrap_or(false) {
+                if hero_target
+                    && disable
+                    && cle.is_attacker_hero().unwrap_or(false)
+                    && let (Some(&attacker), Some(&target)) = (
+                        cle.attacker_name().ok().and_then(|s| self.by_hero.get(s)),
+                        cle.target_name().ok().and_then(|s| self.by_hero.get(s)),
+                    )
+                    && self.teams.get(attacker) != self.teams.get(target)
+                {
                     self.disables.push(RawDisable {
                         tick: ctx.tick(),
                         timestamp: cle.timestamp().unwrap_or_default(),
-                        attacker: name(cle.attacker_name()),
-                        target: name(cle.target_name()),
+                        attacker,
+                        target,
                     });
                 }
                 return Ok(());
@@ -626,6 +739,54 @@ impl Collector {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// 归属同 tick 的助攻：禁止击杀者给自己记助攻；同 tick 多人阵亡时优先匹配近 10 秒对该被杀者造成过伤害/控制的玩家
+fn assign_assists(kills: &mut [Kill], changes: &mut [ScoreChange], players: &[Player], damage: &[Damage], disables: &[Disable]) {
+    let participated = |player: usize, kill: &Kill| -> bool {
+        let from = kill.game_time - 10.0;
+        let to = kill.game_time + 0.05;
+        let lo = damage.partition_point(|d| d.game_time < from);
+        if damage[lo..].iter().take_while(|d| d.game_time <= to).any(|d| d.attacker == player && d.target == kill.victim) {
+            return true;
+        }
+        let lo = disables.partition_point(|d| d.game_time < from);
+        disables[lo..].iter().take_while(|d| d.game_time <= to).any(|d| d.attacker == player && d.target == kill.victim)
+    };
+
+    let mut i = 0;
+    while i < kills.len() {
+        let tick = kills[i].tick;
+        let mut j = i + 1;
+        while j < kills.len() && kills[j].tick == tick {
+            j += 1;
+        }
+        let group = &mut kills[i..j];
+        for ch in changes.iter_mut().filter(|ch| ch.tick == tick && ch.assists > 0) {
+            let p_team = players[ch.player].team;
+            // 第一轮：优先分配给该玩家未击杀、阵营相反、且近期参与过伤害或控制的阵亡事件
+            for k in group.iter_mut() {
+                if ch.assists <= 0 {
+                    break;
+                }
+                if players[k.victim].team != p_team && k.killer != Some(ch.player) && !k.assists.contains(&ch.player) && participated(ch.player, k) {
+                    ch.assists -= 1;
+                    k.assists.push(ch.player);
+                }
+            }
+            // 第二轮：光环/增益类助攻没有直接伤害记录，兜底分配给同 tick 其余符合条件的阵亡事件
+            for k in group.iter_mut() {
+                if ch.assists <= 0 {
+                    break;
+                }
+                if players[k.victim].team != p_team && k.killer != Some(ch.player) && !k.assists.contains(&ch.player) {
+                    ch.assists -= 1;
+                    k.assists.push(ch.player);
+                }
+            }
+        }
+        i = j;
     }
 }
 
@@ -668,5 +829,74 @@ mod tests {
         assert_eq!(claim_kill(&mut changes, &players, 100, 3, Some(1)), Some(1));
         assert_eq!(claim_kill(&mut changes, &players, 100, 3, Some(0)), Some(0));
         assert_eq!(claim_kill(&mut changes, &players, 100, 3, None), None);
+    }
+
+    #[test]
+    fn same_tick_assists_never_credit_killer_and_match_participants() {
+        let players = vec![player(0, 2), player(1, 2), player(2, 3), player(3, 3)];
+        let mut kills = vec![
+            Kill { tick: 100, game_time: 50.0, victim: 2, killer: Some(0), killer_unit: String::new(), assists: vec![] },
+            Kill { tick: 100, game_time: 50.0, victim: 3, killer: Some(1), killer_unit: String::new(), assists: vec![] },
+        ];
+        // #0 击杀了 #2 并助攻了 #3；#1 击杀了 #3 并助攻了 #2
+        let mut changes = vec![
+            ScoreChange { tick: 100, player: 0, kills: 0, assists: 1 },
+            ScoreChange { tick: 100, player: 1, kills: 0, assists: 1 },
+        ];
+        let damage = vec![
+            Damage { tick: 90, game_time: 49.5, attacker: 0, target: 3, value: 100, target_health: 200, via_source: false },
+            Damage { tick: 90, game_time: 49.5, attacker: 1, target: 2, value: 100, target_health: 200, via_source: false },
+        ];
+        assign_assists(&mut kills, &mut changes, &players, &damage, &[]);
+        assert_eq!(kills[0].assists, vec![1]);
+        assert_eq!(kills[1].assists, vec![0]);
+    }
+
+    #[test]
+    fn time_at_and_tick_at_handle_pre_horn_nan_and_pauses() {
+        let clock = vec![
+            ClockSample { tick: 3000, game_time: 0.0 },
+            ClockSample { tick: 3030, game_time: 1.0 },
+            // 期间暂停 10 秒（300 tick）
+            ClockSample { tick: 3360, game_time: 2.0 },
+        ];
+        // 号角前 5 秒应保留负时间
+        assert!((time_at(&clock, 2850) + 5.0).abs() < 1e-3);
+        let r = Replay {
+            match_id: 1,
+            game_build: 0,
+            game_mode: 22,
+            lobby_type: None,
+            league: None,
+            playback_ticks: 4000,
+            game_start_time: 100.0,
+            players: vec![],
+            kills: vec![],
+            multi_kills: vec![],
+            kill_streaks: vec![],
+            damage: vec![],
+            clock,
+            disables: vec![],
+            max_health: vec![],
+            roshan_kills: vec![],
+            aegis_steals: vec![],
+        };
+        assert_eq!(r.tick_at(f32::NAN), None);
+        assert_eq!(r.tick_at(f32::INFINITY), None);
+        // 落在暂停跨度内 1.5s 时，应从左端点 3030 顺推 15 tick -> 3045，而非落入暂停末尾
+        assert_eq!(r.tick_at(1.5), Some(3045));
+    }
+
+    #[test]
+    fn newer_replay_survives_parser_panic() {
+        let build = Arc::new(AtomicU32::new(0));
+        let b2 = build.clone();
+        let res: Result<()> = parse_guarded(build.clone(), || {
+            b2.store(VERIFIED_GAME_BUILD + 5, Ordering::Relaxed);
+            panic!("simulated source2-demo panic");
+        });
+        let err = wrap_parse_error(res, build.load(Ordering::Relaxed), Path::new("1.dem")).unwrap_err();
+        let nr = err.downcast_ref::<NewerReplay>().expect("should wrap NewerReplay");
+        assert_eq!(nr.build, VERIFIED_GAME_BUILD + 5);
     }
 }

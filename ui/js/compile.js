@@ -35,29 +35,81 @@ export async function showCompile(view, nav) {
     if (!root.isConnected) return stopWatching();
     if (draft.groups.some((g) => String(g.match_id) === String(id))) refresh();
   });
+  nav.onCleanup?.(stopWatching);
 
-  async function refresh() {
-    try {
-      draft = await api.compilationDraft();
-    } catch {
-      return;
+  /** 下载按钮列表（含比赛 ID、按钮引用与当前加载态），同一场多个玩家各自独立更新，不重画整页、不打断名称输入焦点 */
+  const dlButtons = [];
+  const isDownloading = (id) => downloads.all().some((x) => x.id === id && (x.state === "queued" || x.state === "running"));
+  const stopChanges = downloads.onChange(() => {
+    if (!root.isConnected) return stopChanges();
+    for (const entry of dlButtons) {
+      const loading = isDownloading(entry.id);
+      if (loading === entry.loading) continue;
+      entry.loading = loading;
+      entry.btn.disabled = loading;
+      entry.btn.textContent = t(loading ? "cmp.downloading" : "cmp.download");
     }
-    if (root.isConnected) render();
+  });
+  nav.onCleanup?.(stopChanges);
+
+  let queue = Promise.resolve();
+  function enqueue(fn) {
+    const next = queue.then(fn, fn);
+    queue = next.catch(() => {});
+    return next;
   }
 
-  /** 改草稿：等 Rust 改完，按它返回的草稿重画，右上角的「待录合集」跟着变 */
-  async function change(call) {
-    try {
-      draft = await call();
-    } catch (e) {
-      alert(e.message);
-      return;
+  let pendingRename = Promise.resolve();
+  let currentNameInput = null;
+  let submittedName = draft.name;
+  function flushRename() {
+    const val = currentNameInput?.value;
+    if (val != null && val !== submittedName) {
+      submittedName = val;
+      pendingRename = enqueue(async () => {
+        try {
+          draft = await api.compilationRename(val);
+          submittedName = draft.name;
+          nav.cmpChanged(draft);
+        } catch (e) {
+          submittedName = draft.name;
+          alert(e.message);
+        }
+      });
     }
-    nav.cmpChanged(draft);
-    if (root.isConnected) render();
+    return pendingRename;
+  }
+
+  async function refresh() {
+    await enqueue(async () => {
+      try {
+        draft = await api.compilationDraft();
+        submittedName = draft.name;
+      } catch {
+        return;
+      }
+      if (root.isConnected) render();
+    });
+  }
+
+  /** 改草稿：串行执行，等 Rust 改完按返回的草稿重画，右上角的「待录合集」跟着变 */
+  function change(call) {
+    return enqueue(async () => {
+      try {
+        draft = await call();
+        submittedName = draft.name;
+      } catch (e) {
+        alert(e.message);
+        return;
+      }
+      nav.cmpChanged(draft);
+      if (root.isConnected) render();
+    });
   }
 
   function render() {
+    dlButtons.length = 0;
+    currentNameInput = null;
     const head = el("div", { class: "page-head" }, el("h1", {}, t("cmp.title")), el("span", { class: "muted", style: "font-size:13px" }, t("cmp.sub")));
     if (!draft.groups.length) {
       root.replaceChildren(head, el("div", { class: "card" }, el("p", { class: "muted", style: "margin:0" }, t("cmp.empty"))));
@@ -65,9 +117,18 @@ export async function showCompile(view, nav) {
     }
     let no = 0;
     const group = (g, i) => {
-      const loading = downloads.all().some((x) => x.id === String(g.match_id) && (x.state === "queued" || x.state === "running"));
+      const id = String(g.match_id);
+      const loading = isDownloading(id);
       const needed = g.clips.some((c) => !c.recorded);
       const open = () => nav.openMatch(g.match_id, { from: "compile", player: g.player });
+      let dlBtn = null;
+      if (!g.replay && needed) {
+        dlBtn = el("button", {
+          type: "button", disabled: loading || null,
+          onclick: () => { downloads.add(g.match_id); },
+        }, t(loading ? "cmp.downloading" : "cmp.download"));
+        dlButtons.push({ id, btn: dlBtn, loading });
+      }
       return el("div", { class: "cmp-group" },
         el("div", { class: "cmp-head" },
           el("span", { class: "ord" }, t("cmp.nth", { n: i + 1 })),
@@ -81,10 +142,7 @@ export async function showCompile(view, nav) {
           el("span", { class: "spacer" }),
           // 录像不在本地（删了）：还有没录的片段就要先下载
           !g.replay && needed ? el("span", { class: "gone" }, t("cmp.replayGone")) : null,
-          !g.replay && needed ? el("button", {
-            type: "button", disabled: loading || null,
-            onclick: (e) => { e.currentTarget.disabled = true; e.currentTarget.textContent = t("cmp.downloading"); downloads.add(g.match_id); },
-          }, t(loading ? "cmp.downloading" : "cmp.download")) : null,
+          dlBtn,
           el("span", { class: "meta" },
             modeTag(g.game_mode, g.lobby_type, g.league),
             el("span", {}, String(g.match_id)),
@@ -104,10 +162,17 @@ export async function showCompile(view, nav) {
     const cameraButtons = cameras.map((v) => el("button", {
       type: "button", role: "radio", class: v === cameraValue ? "on" : "", "aria-checked": String(v === cameraValue),
       title: t(`match.camera.${v}.hint`),
-      onclick: () => { cameraValue = v; render(); },
+      onclick: () => {
+        cameraValue = v;
+        cameraButtons.forEach((b, idx) => {
+          b.classList.toggle("on", cameras[idx] === v);
+          b.setAttribute("aria-checked", String(cameras[idx] === v));
+        });
+      },
     }, t(`match.camera.${v}`)));
-    const nameInput = el("input", { type: "text", maxlength: 40, placeholder: t("cmp.defaultName"), value: draft.name });
-    nameInput.addEventListener("change", () => change(() => api.compilationRename(nameInput.value)));
+    const nameInput = el("input", { type: "text", maxlength: 40, placeholder: t("cmp.defaultName"), value: submittedName });
+    currentNameInput = nameInput;
+    nameInput.addEventListener("change", () => { flushRename(); });
 
     // 底部：几场、几段、成片多长、约多久录完。超过 5 分钟红字、不能录；要录的场次录像不在本地也不能录，先下载
     const over = draft.secs > MAX_SECS + 0.5;
@@ -120,12 +185,21 @@ export async function showCompile(view, nav) {
         : el("span", { class: "muted mono" }, allRecorded
           ? t("cmp.summaryDone", { matches: draft.groups.length, n: draft.clips, len: clock(draft.secs) })
           : t("cmp.summary", { matches: draft.groups.length, n: draft.clips, len: clock(draft.secs), minutes: Math.max(1, Math.round(draft.estimated_secs / 60)) }));
+    let starting = false;
+    const launch = async (opts) => {
+      if (starting) return;
+      starting = true;
+      try {
+        await flushRename();
+        if (!root.isConnected) return;
+        await nav.recordCompilation(opts);
+      } finally {
+        starting = false;
+      }
+    };
     const start = el("button", {
       type: "button", class: "primary", disabled: over || missing > 0 || null,
-      onclick: () => {
-        settings.camera = cameraValue;
-        nav.recordCompilation({ camera: cameraValue });
-      },
+      onclick: () => launch({ camera: cameraValue }),
     }, t(allRecorded ? "cmp.make" : "cmp.record"));
     // 录了一部分（停下、出错、有场次没录成之后）：也可以不录了，只用录好的合成。和录制结果页上那个按钮是同一个
     // （2026-12-11 起这里也有：原来只在结果页和导航的「待处理」里，离开结果页、重启或录了别的就点不到了）。
@@ -134,7 +208,7 @@ export async function showCompile(view, nav) {
     const recordedSecs = draft.groups.flatMap((g) => g.clips).filter((c) => c.recorded).reduce((a, c) => a + c.duration, 0);
     const useRecorded = draft.recorded && !allRecorded ? el("button", {
       type: "button", title: t("cmp.useRecordedHint"), disabled: recordedSecs > MAX_SECS + 0.5 || null,
-      onclick: () => nav.recordCompilation({ onlyRecorded: true }),
+      onclick: () => launch({ onlyRecorded: true }),
     }, t("rec.cmp.useRecorded", { n: recordedGroups })) : null;
 
     root.replaceChildren(

@@ -106,9 +106,16 @@ fn parse_speed(s: &str) -> Result<f32, String> {
 
 fn parse_resolution(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = s.split_once(['x', 'X', '*']).ok_or("要写成 宽x高，例如 1920x1080")?;
-    match (w.trim().parse(), h.trim().parse()) {
-        (Ok(w), Ok(h)) if w >= 640 && h >= 480 => Ok((w, h)),
-        _ => Err("要写成 宽x高，例如 1920x1080".into()),
+    match (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+        (Ok(w), Ok(h)) if (320..=7680).contains(&w) && (240..=4320).contains(&h) && w % 2 == 0 && h % 2 == 0 => Ok((w, h)),
+        _ => Err("分辨率须为偶数，范围 320x240 至 7680x4320（例如 1920x1080）".into()),
+    }
+}
+
+fn parse_non_neg_secs(s: &str) -> Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(v) if v.is_finite() && (0.0..=300.0).contains(&v) => Ok(v),
+        _ => Err("时间参数须为 0 到 300 之间的有限数字".into()),
     }
 }
 
@@ -135,19 +142,19 @@ struct Rules {
     #[arg(long, value_enum)]
     anchor: Option<AnchorArg>,
     /// 相邻两次伤害间隔不超过多少秒算同一波战斗
-    #[arg(long)]
+    #[arg(long, value_parser = parse_non_neg_secs)]
     damage_gap: Option<f32>,
     /// 起点最多在击杀前多少秒
-    #[arg(long)]
+    #[arg(long, value_parser = parse_non_neg_secs)]
     max_lead: Option<f32>,
     /// 击杀后留多少秒
-    #[arg(long)]
+    #[arg(long, value_parser = parse_non_neg_secs)]
     post: Option<f32>,
     /// 相邻击杀间隔不超过多少秒合成一个片段
-    #[arg(long)]
+    #[arg(long, value_parser = parse_non_neg_secs)]
     merge_gap: Option<f32>,
     /// 片段内空档不超过多少秒就保留
-    #[arg(long)]
+    #[arg(long, value_parser = parse_non_neg_secs)]
     keep_gap: Option<f32>,
 }
 
@@ -193,11 +200,12 @@ fn run() -> Result<()> {
             let ff = media::ffmpeg::Ffmpeg::locate(ffmpeg.as_deref())?;
             let p = rules.params();
             let (r, player) = load(&dir, &replay, player)?;
+            ensure_in_game_replays(r.match_id)?;
             let plan = clips::plan(&r, player, &p);
             if plan.is_empty() {
                 bail!("这名玩家整场没有击杀，没有可录的片段");
             }
-            let wanted: Vec<usize> = if clips.is_empty() { (1..=plan.len()).collect() } else { clips };
+            let wanted: Vec<usize> = if clips.is_empty() { (1..=plan.len()).collect() } else { dedup_preserve_order(&clips) };
             let n = naming();
             let mut selected = Vec::new();
             for i in wanted {
@@ -238,6 +246,29 @@ fn run() -> Result<()> {
             record::run(&r, player, &selected, &ff, &o)
         }
     }
+}
+
+fn dedup_preserve_order(items: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(items.len());
+    for &x in items {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// 游戏里的 `playdemo replays/<match_id>` 只从客户端自己的 `dota\replays\` 目录读录像，启动游戏前先快速核对
+pub(crate) fn ensure_in_game_replays(match_id: u64) -> Result<()> {
+    let replays_dir = game::launch::replays_dir().context("找不到 Dota 2 的录像目录")?;
+    let expected = replays_dir.join(format!("{match_id}.dem"));
+    if !expected.is_file() {
+        bail!(
+            "Dota 2 只能播放游戏录像目录里的文件，但找不到：{}。\n若使用 --dir 或外部 .dem 文件，请先将其复制到该目录。",
+            expected.display()
+        );
+    }
+    Ok(())
 }
 
 fn hero(name: &str) -> &str {
@@ -282,7 +313,11 @@ fn list(dir: &std::path::Path) -> Result<()> {
                 let mine = me
                     .and_then(|id| s.players.iter().find(|p| p.account_id == id))
                     .map(|p| {
-                        let won = if p.team == s.winner { "胜" } else { "负" };
+                        let won = if matches!(s.winner, 2 | 3) {
+                            if p.team == s.winner { "胜" } else { "负" }
+                        } else {
+                            "-"
+                        };
                         format!("{}（{won}）", hero(&p.hero))
                     })
                     .unwrap_or_else(|| "—".into());
@@ -374,4 +409,22 @@ fn plan(dir: &std::path::Path, which: &str, player: Option<u64>, p: &Params) -> 
         secs / 60.0
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolution_rules_and_clips_validation() {
+        assert_eq!(parse_resolution("1920x1080").unwrap(), (1920, 1080));
+        assert!(parse_resolution("1921x1080").is_err());
+        assert!(parse_resolution("100x100").is_err());
+        assert!(parse_resolution("99999x1080").is_err());
+        assert!(parse_non_neg_secs("3.5").is_ok());
+        assert!(parse_non_neg_secs("-1").is_err());
+        assert!(parse_non_neg_secs("NaN").is_err());
+        assert!(parse_non_neg_secs("inf").is_err());
+        assert_eq!(dedup_preserve_order(&[3, 1, 3, 2, 1]), vec![3, 1, 2]);
+    }
 }

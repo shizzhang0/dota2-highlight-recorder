@@ -79,6 +79,12 @@ export function recordingMatch() {
   return rec && !rec.result ? rec.matchId : null;
 }
 
+/** 录制徽章当前阶段（供切换语言后恢复导航栏标记文字） */
+export function recordingPhase() {
+  if (!rec || rec.result) return null;
+  return rec.stopping ? "stopping" : rec.compiling ? "compiling" : "recording";
+}
+
 /** 录完的结果是哪种：录完 / 停止 / 出错 */
 const resultKind = (f) => (f.error ? "error" : f.cancelled ? "stopped" : "done");
 /** 合集录完的结果：另有「有场次没录成」（partial，没停、没出错，但有场次没录成，所以没合成） */
@@ -133,11 +139,13 @@ async function follow(dialog, mine, { call, isMine, onFinished, onFailed }) {
   rec = mine;
   const update = () => page?.();
   let poll = null;
+  const unlisten = [];
   // 录完：保留这次的状态，进度页原地改成结果。`record-finished` 和下面的查询谁先到用谁，只处理一次
   const finish = (f, how) => {
     if (mine.result) return;
     clearInterval(poll);
-    unlisten.forEach((u) => u());
+    unlisten.splice(0).forEach((u) => u());
+    asking?.close();
     api.writeLog("界面", `${how}：${f.compilation ? "合集" : `比赛 ${f.match_id}`}`).catch(() => {});
     // 合集里没录成的场次（按比赛、玩家认）
     if (mine.cmp) {
@@ -151,77 +159,87 @@ async function follow(dialog, mine, { call, isMine, onFinished, onFailed }) {
     update();
     onFinished(f);
   };
-  const unlisten = await Promise.all([
-    // 预计要录多久（秒，从开始录算，不含启动游戏），横幅上算还要多久用
-    listen("record-started", (s) => {
-      rec.estimated = s.estimated_secs;
-      if (!rec.cmp) rec.videos = s.videos ?? [];
+
+  try {
+    // 顺序注册并在失败时清理已注册的监听，防止 Promise.all 半途报错泄漏监听
+    unlisten.push(await listen("record-started", (s) => {
+      if (rec !== mine) return;
+      mine.estimated = s.estimated_secs;
+      if (!mine.cmp) mine.videos = s.videos ?? [];
       update();
-    }),
-    listen("record-event", (e) => {
+    }));
+    unlisten.push(await listen("record-event", (e) => {
+      if (rec !== mine) return;
       const text = describe(e);
-      if (text) rec.log.push(text);
-      if (e.kind === "recording") rec.started = Date.now();
+      if (text) mine.log.push(text);
+      if (e.kind === "recording") mine.started = Date.now();
       // 收尾时没恢复成功的，结果里要告诉用户
-      else if (e.kind === "window_size_not_restored") rec.sizeNotRestored = text;
-      else if (e.kind === "restore_failed") rec.restoreFailed = text;
+      else if (e.kind === "window_size_not_restored") mine.sizeNotRestored = text;
+      else if (e.kind === "restore_failed") mine.restoreFailed = text;
       else if (e.kind === "clip_started") {
-        rec.current = e.index; rec.bar = null; rec.frames = null;
-        const c = rec.cmp && rec.clips.find((x) => x.index === e.index);
-        if (c) { rec.cmp.group = c.group; rec.hero = rec.cmp.groups[c.group].hero; }
+        mine.current = e.index; mine.bar = null; mine.frames = null;
+        const c = mine.cmp && mine.clips.find((x) => x.index === e.index);
+        if (c) { mine.cmp.group = c.group; mine.hero = mine.cmp.groups[c.group].hero; }
       }
       // 合集换下一场（加载录像）、某场没录成（接着录下一场）
-      else if (e.kind === "match_started" && rec.cmp) {
-        const gi = rec.cmp.todo[e.n - 1];
-        if (gi != null) { rec.cmp.group = gi; rec.hero = rec.cmp.groups[gi].hero; }
-        rec.current = null; rec.bar = null; rec.frames = null;
+      else if (e.kind === "match_started" && mine.cmp) {
+        const gi = mine.cmp.todo[e.n - 1];
+        if (gi != null) { mine.cmp.group = gi; mine.hero = mine.cmp.groups[gi].hero; }
+        mine.current = null; mine.bar = null; mine.frames = null;
       }
-      else if (e.kind === "match_failed" && rec.cmp) {
-        const gi = rec.cmp.todo[e.n - 1];
-        if (gi != null) rec.cmp.failed.set(gi, { error: e.reason, error_kind: e.fail });
-        rec.current = null; rec.bar = null; rec.frames = null;
+      else if (e.kind === "match_failed" && mine.cmp) {
+        const gi = mine.cmp.todo[e.n - 1];
+        if (gi != null) mine.cmp.failed.set(gi, { error: e.reason, error_kind: e.fail });
+        mine.current = null; mine.bar = null; mine.frames = null;
       }
-      else if (e.kind === "clip_done") rec.done.add(e.index);
+      else if (e.kind === "clip_done") mine.done.add(e.index);
       // 这一段的进度：按游戏报来的帧数走
-      else if (e.kind === "segment_started") { rec.bar = 0; rec.frames = [0, e.frames]; }
-      else if (e.kind === "segment_progress") { rec.bar = e.frames / e.total; rec.frames = [e.frames, e.total]; }
-      else if (e.kind === "segment_done") rec.bar = 1;
+      else if (e.kind === "segment_started") { mine.bar = 0; mine.frames = [0, e.frames]; }
+      else if (e.kind === "segment_progress") { mine.bar = e.frames / e.total; mine.frames = [e.frames, e.total]; }
+      else if (e.kind === "segment_done") mine.bar = 1;
       // 片段录完、游戏已经退了，开始生成视频：页面换成「正在生成视频」。原来标题、导航还写「录制中」，
       // 大字停在最后一个片段上（2026-12-03 用户：录制完了，为啥还显示录制中）
       else if (e.kind === "compiling") {
-        rec.compiling = { n: e.n, total: e.total, name: e.name };
-        rec.current = null; rec.bar = 0; rec.frames = null; rec.encode = null;
+        mine.compiling = { n: e.n, total: e.total, name: e.name };
+        mine.current = null; mine.bar = 0; mine.frames = null; mine.encode = null;
         const badge = document.getElementById("recording-badge");
-        if (badge && !rec.stopping) badge.textContent = t("nav.compiling");
+        if (badge && !mine.stopping) badge.textContent = t("nav.compiling");
       }
       // 生成视频的进度：ffmpeg 编到第几秒（2026-12-07 起，原来这一步没有进度）
-      else if (e.kind === "compile_progress" && rec.compiling?.n === e.n && !rec.stopping) {
-        rec.bar = e.total > 0 ? e.secs / e.total : 0;
-        rec.encode = [e.secs, e.total];
+      else if (e.kind === "compile_progress" && mine.compiling?.n === e.n && !mine.stopping) {
+        mine.bar = e.total > 0 ? e.secs / e.total : 0;
+        mine.encode = [e.secs, e.total];
       }
-      if (text && e.kind !== "clip_started") rec.step = text;
+      if (text && e.kind !== "clip_started") mine.step = text;
       update();
-    }),
+    }));
     // 点了停止：标题、提示条、导航上的标记都改成「正在停止」，大字跟着收尾的事件走（让游戏退出、改回窗口大小）。
     // 2026-12-02 游戏卡死，停止收尾了 4 分钟，标题和导航一直写着「录制中」，用户以为没停下来
-    listen("record-stopping", (reason) => {
-      rec.stopping = true;
+    unlisten.push(await listen("record-stopping", () => {
+      if (rec !== mine) return;
+      mine.stopping = true;
+      asking?.close();
       // 生成视频时停止：游戏早就退了，只是停下编码
-      rec.step = t(rec.compiling ? "rec.stoppingMaking" : "rec.stopping");
-      if (rec.compiling) { rec.bar = null; rec.encode = null; }
+      mine.step = t(mine.compiling ? "rec.stoppingMaking" : "rec.stopping");
+      if (mine.compiling) { mine.bar = null; mine.encode = null; }
       const badge = document.getElementById("recording-badge");
       if (badge) badge.textContent = t("nav.stopping");
       update();
-    }),
-    listen("record-confirm", async (q) => {
+    }));
+    unlisten.push(await listen("record-confirm", async (q) => {
+      if (rec !== mine) return;
       const yes = await ask(dialog, q.question, q.id);
-      if (yes !== null) api.answerConfirm(q.id, yes);
-    }),
-    listen("record-confirm-done", (id) => { if (asking?.id === id) asking.close(); }),
-    listen("record-finished", (f) => finish(f, "收到录完")),
-  ]);
+      if (yes !== null) api.answerConfirm(q.id, yes).catch(() => {});
+    }));
+    unlisten.push(await listen("record-confirm-done", (id) => {
+      if (rec !== mine) return;
+      if (asking?.id === id) asking.close();
+    }));
+    unlisten.push(await listen("record-finished", (f) => {
+      if (rec !== mine) return;
+      finish(f, "收到录完");
+    }));
 
-  try {
     await call();
     // 保底：每 3 秒问一次后台还在不在录，不录了就直接取结果，免得 `record-finished` 万一没送到就一直停在「录制中」。
     // 2026-11-18/19 页面要点一下窗口才收到「录完了」：是录完后又切了一次前台，之后页面和后台之间的消息
@@ -233,10 +251,13 @@ async function follow(dialog, mine, { call, isMine, onFinished, onFailed }) {
     }, 3000);
     if (mine.result) clearInterval(poll);
   } catch (e) {
-    unlisten.forEach((u) => u());
-    rec = null;
-    page = null;
-    onFailed(e.message);
+    unlisten.splice(0).forEach((u) => u());
+    asking?.close();
+    if (rec === mine) {
+      rec = null;
+      page = null;
+    }
+    onFailed(e.message ?? String(e));
   }
 }
 
@@ -249,14 +270,14 @@ async function follow(dialog, mine, { call, isMine, onFinished, onFailed }) {
  * 录合集时（2026-12-10 起，`rec.cmp`）：标题旁是合集名、第几场、第几个片段；英雄大图跟着正在录的那场换；
  * 全部片段按场次分组，每组右边是这场的状态；有场次没录成（或停下、出错）时给「重试没录成的」「用已录的 N 场合成」
  * （`cmp.retry`、`cmp.useRecorded`），左上角回合集页（`cmp.back`），做好了才回高光视频 */
-export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
+export function showRecording(view, { onVideos, onRetry, cmp = {}, onCleanup }) {
   const title = el("h1", {}, t("rec.title"));
   const meta = el("span", { class: "meta rec-meta" });
   // 标题旁：英雄名（亮）、比赛 ID、第几个片段、用时，用间距分开（2026-11-25 起，原来用「·」连成一串）
   const setMeta = (...parts) => meta.replaceChildren(...parts.filter(Boolean).map((x, i) => el("span", { class: i === 0 ? "rm-hero" : "" }, x)));
   const stopBtn = el("button", {
     type: "button",
-    onclick: () => { stopBtn.disabled = true; api.stopRecording(); },
+    onclick: () => { stopBtn.disabled = true; api.stopRecording().catch(() => {}); },
   }, t("rec.stop"));
   // 合集没做好时回合集页（录好的片段、没录的都在那里），其他回高光视频
   const backToCmp = () => Boolean(rec?.cmp && rec.result && !rec.result.products && cmp.back);
@@ -276,6 +297,7 @@ export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
     }
   };
   document.addEventListener("mouseup", onMouseBack);
+  onCleanup?.(() => document.removeEventListener("mouseup", onMouseBack));
   const stepper = el("div", { class: "stepper", hidden: true });
   const warn = el("p", { class: "warn" });
   const lbl = el("span", { class: "lbl" });
@@ -456,7 +478,10 @@ export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
         ? t("rec.cmp.nowClip", { m: c.group + 1, hero: heroName(rec.cmp.groups[c.group].hero), n: c.index })
         : t("rec.nowClip", { n: c.index });
       big.textContent = span(c.start, c.end);
-      victims.replaceChildren(el("span", { class: "lbl", style: "margin-right:6px" }, t("rec.kills")), ...c.victims.map((v) => heroIcon(v)));
+      victims.replaceChildren(
+        el("span", { class: "lbl", style: "margin-right:6px" }, t("rec.kills")),
+        ...(c.victims.length ? c.victims.map((v) => heroIcon(v)) : [el("span", { class: "muted" }, t("scene.roshan"))]),
+      );
     } else {
       // 启动游戏、加载录像、正在停下：没有正在录的片段，大字显示现在在做什么
       lbl.textContent = "";
@@ -464,7 +489,7 @@ export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
       big.style.fontSize = "20px";
       victims.replaceChildren();
     }
-    if (c) big.style.fontSize = "";
+    if (c && !rec.stopping) big.style.fontSize = "";
     barBox.hidden = rec.bar === null;
     fill.style.width = `${Math.min(100, (rec.bar ?? 0) * 100)}%`;
     pct.replaceChildren(...(making ? [
@@ -494,6 +519,7 @@ export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
     videosHead.hidden = videos.hidden = !has;
     // 录完后不再是「要生成的」；左上角已经有「← 高光视频」，不再说会出现在哪
     videosHead.textContent = t(f ? "rec.videosResult" : "rec.videos");
+    videosHint.textContent = t(rec.cmp ? "rec.cmp.videosHint" : "rec.videosHint");
     videosHint.hidden = !has || Boolean(f);
     // 有成品时单段做完就删了，「会出现在高光视频里」说的是下面的视频
     clipsHint.hidden = has;
@@ -519,6 +545,7 @@ export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
     if (!big.isConnected || !rec || rec.result) clearInterval(tick);
     else progress();
   }, 1000);
+  onCleanup?.(() => clearInterval(tick));
   page = () => {
     if (!rec || !big.isConnected) return;
     if (rec.result) finished(rec.result);
@@ -533,7 +560,7 @@ export function showRecording(view, { onVideos, onRetry, cmp = {} }) {
       const failed = rec.cmp?.failed.has(x.group);
       return el("div", { class: `rec-step ${state}` },
         el("span", { class: "tr" }, no ? el("small", {}, String(x.index)) : null, span(x.start, x.end)),
-        el("span", { class: "hero-icons" }, x.victims.map((v) => heroIcon(v, true))),
+        el("span", { class: "hero-icons" }, x.victims.length ? x.victims.map((v) => heroIcon(v, true)) : el("span", { class: "muted" }, t("scene.roshan"))),
         el("span", { class: "st" }, t(state === "done" ? "rec.st.done" : state === "cur" ? "rec.st.cur" : failed ? "rec.st.skipped" : waiting)),
       );
     };

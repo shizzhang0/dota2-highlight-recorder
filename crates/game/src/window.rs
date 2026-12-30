@@ -8,6 +8,7 @@
 use anyhow::{Result, bail};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClientRect, IsIconic, PostMessageW, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, ShowWindow, WM_KEYDOWN, WM_KEYUP,
@@ -22,9 +23,23 @@ pub fn dota_window() -> Result<HWND> {
     }
 }
 
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 // PGUP, PGDN, END, HOME, LEFT, UP, RIGHT, DOWN
+            | 0x2D..=0x2E // INS, DEL
+            | 0x5B..=0x5D // LWIN, RWIN, APPS
+            | 0x6F // DIVIDE
+            | 0x90 // NUMLOCK
+            | 0xA3 // RCONTROL
+            | 0xA5 // RMENU
+    )
+}
+
 pub fn post_key(window: HWND, vk: u16) -> Result<()> {
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as isize;
-    let down = 1 | (scan << 16);
+    let ext = if is_extended_vk(vk) { 1isize << 24 } else { 0 };
+    let down = 1 | (scan << 16) | ext;
     let up = down | (0b11 << 30);
     unsafe {
         PostMessageW(window, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(down))?;
@@ -65,8 +80,14 @@ pub fn client_rect(window: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut r = RECT::default();
     let mut origin = POINT::default();
     unsafe {
-        GetClientRect(window, &mut r).ok()?;
-        ClientToScreen(window, &mut origin).ok().ok()?;
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let ok = GetClientRect(window, &mut r).is_ok() && ClientToScreen(window, &mut origin).as_bool();
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        if !ok {
+            return None;
+        }
     }
     Some((origin.x, origin.y, r.right - r.left, r.bottom - r.top))
 }

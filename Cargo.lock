@@ -1432,7 +1432,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde_json",
- "tiny_http",
  "windows 0.58.0",
  "winreg 0.52.0",
 ]

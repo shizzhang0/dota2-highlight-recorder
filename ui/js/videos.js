@@ -61,16 +61,20 @@ function playerDialog() {
   return player;
 }
 
+let playSeq = 0;
+
 /** 在应用里播放。`name` 是播放窗口的标题：文字，或者几个元素（英雄 + 内容 + 玩家名 + 比赛 ID，见 `videoTitle`） */
 export async function play(path, name) {
+  const seq = ++playSeq;
   const p = playerDialog();
   let url;
   try {
     url = await api.videoUrl(path);
   } catch (e) {
-    alert(e.message);
+    if (seq === playSeq) alert(e.message);
     return;
   }
+  if (seq !== playSeq) return;
   // 每次打开按当前语言刷新静态文案（切完语言不用重启）
   p.error.textContent = t("videos.play.error");
   p.reveal.textContent = t("videos.reveal");
@@ -79,7 +83,7 @@ export async function play(path, name) {
   p.close.title = t("videos.play.close");
   p.title.replaceChildren(...[name].flat().filter(Boolean));
   p.error.hidden = true;
-  p.reveal.onclick = () => api.reveal(path);
+  p.reveal.onclick = () => api.reveal(path).catch((e) => alert(e.message));
   p.external.onclick = () => {
     p.dialog.close();
     api.openFile(path).catch((e) => alert(e.message));
@@ -100,7 +104,7 @@ function iconButton(svg, { title, ...attrs }) {
   b.innerHTML = svg;
   return b;
 }
-export const revealButton = (path) => iconButton(FOLDER_ICON, { class: "reveal", title: t("videos.reveal"), onclick: () => api.reveal(path) });
+export const revealButton = (path) => iconButton(FOLDER_ICON, { class: "reveal", title: t("videos.reveal"), onclick: () => api.reveal(path).catch((e) => alert(e.message)) });
 
 /** 播放窗口的标题：英雄（白）+ 内容（金）+ 时间，后面灰色的玩家名、比赛 ID（2026-11-25 起和卡片一个样式，原来用「·」连成一串） */
 export function videoTitle({ hero, kind, when, player, matchId }) {
@@ -256,7 +260,7 @@ function heroVideos(m, p) {
   for (const c of p.clips) {
     // 2026-11-16 之前的记录没有类别，当成击杀片段。内容写「击杀」「助攻」，时间是起止
     const kind = c.kind ?? "kill";
-    if (c.file) out.push({ m, p, file: c.file, time: c.time, secs: c.end - c.start, kind: t(kind === "assist" ? "product.unitAssists" : "product.unitKills"), when: span(c.start, c.end), clip: { ...c, kind } });
+    if (c.file) out.push({ m, p, file: c.file, time: c.time, secs: c.end - c.start, kind: t(kind === "assist" ? "scene.assist" : "scene.kill"), when: span(c.start, c.end), clip: { ...c, kind } });
   }
   // 成品和集锦（击杀集锦、三杀、自定义集锦）。以前拼的集锦按以前的叫法（击杀集锦、高光集锦），更早的叫"合集"。
   // 单个时刻原来带开始的游戏时间（「三杀 16:40」），2026-12-03 去掉：用户看不出是什么时间，太迷惑

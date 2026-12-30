@@ -65,33 +65,37 @@ pub struct ReplayRow {
     error: Option<String>,
 }
 
+/// 内存缓存上限（防长期运行无界增长）
+const CACHE_CAP: usize = 256;
+
 /// 终场计分板和比赛类型按（比赛 ID, 录像修改时间）缓存：一场约 0.1 秒，首页每次刷新不用重读
 static SCORES: Mutex<Vec<((u64, u64), replay::FinalState)>> = Mutex::new(Vec::new());
 /// 终场计分板读不到、日志里已经记过的录像（比赛 ID, 录像修改时间）。
-/// 只是兜底：认得出来不是常规比赛的（活动模式等）列表先挡掉、不来读（`list_replays`），
-/// 这里记的是看着像常规比赛、解析库却读不了的，列表里这场只是没有战绩、比分，其他照常（2026-12-13）
 static UNREADABLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 fn final_state(path: &std::path::Path, match_id: u64, modified: u64) -> Option<replay::FinalState> {
     let key = (match_id, modified);
-    if let Some((_, s)) = SCORES.lock().unwrap().iter().find(|(k, _)| *k == key) {
+    if let Some((_, s)) = SCORES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
         return Some(s.clone());
     }
     let s = match replay::final_state(path) {
         Ok(s) => s,
         Err(e) => {
             // 读不到的不进缓存，下次刷新再试（一场十几毫秒）；日志里同一个文件只记一次
-            let mut seen = UNREADABLE.lock().unwrap();
+            let mut seen = UNREADABLE.lock().unwrap_or_else(|e| e.into_inner());
             if !seen.contains(&key) {
-                seen.push(key);
+                seen.retain(|(id, _)| *id != match_id);
+                seen.insert(0, key);
+                seen.truncate(CACHE_CAP);
                 crate::log::app(&format!("录像 {match_id} 读不到终场计分板：{e:#}"));
             }
             return None;
         }
     };
-    let mut cache = SCORES.lock().unwrap();
+    let mut cache = SCORES.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|((id, _), _)| *id != match_id);
-    cache.push((key, s.clone()));
+    cache.insert(0, (key, s.clone()));
+    cache.truncate(CACHE_CAP);
     Some(s)
 }
 
@@ -101,13 +105,14 @@ static AWARDS: Mutex<Vec<((u64, u64), Awards)>> = Mutex::new(Vec::new());
 
 fn awards(path: &std::path::Path, match_id: u64, modified: u64) -> Option<Awards> {
     let key = (match_id, modified);
-    if let Some((_, a)) = AWARDS.lock().unwrap().iter().find(|(k, _)| *k == key) {
+    if let Some((_, a)) = AWARDS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
         return Some(a.clone());
     }
     let a = replay::awards(path).ok()?;
-    let mut cache = AWARDS.lock().unwrap();
+    let mut cache = AWARDS.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|((id, _), _)| *id != match_id);
-    cache.push((key, a.clone()));
+    cache.insert(0, (key, a.clone()));
+    cache.truncate(CACHE_CAP);
     Some(a)
 }
 
@@ -186,7 +191,7 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
                     row.lineup = Some([side(2), side(3)]).filter(|[r, d]| mine.is_none() && !(r.is_empty() && d.is_empty()));
                     if let Some(p) = mine {
                         row.my_hero = Some(hero(&p.hero));
-                        row.my_won = Some(p.team == s.winner);
+                        row.my_won = matches!(s.winner, 2 | 3).then_some(p.team == s.winner);
                         row.my_score = fin.as_ref().and_then(|b| b.scores.get(p.player_id).copied());
                         let voted = regular.then(|| awards(&f.path, f.match_id, modified)).flatten();
                         row.my_award = voted.and_then(|a| match a.iter().position(|&i| i == p.player_id)? {
@@ -202,8 +207,41 @@ pub fn list_replays() -> Result<Vec<ReplayRow>, String> {
         .collect())
 }
 
-/// 正在下载的比赛和它们的取消标记，同一场不同时下两次
-static DOWNLOADING: Mutex<Vec<(u64, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+/// 正在下载的比赛、取消标记与临时 `.dem.part` 路径，同一场不同时下两次
+static DOWNLOADING: Mutex<Vec<(u64, Arc<AtomicBool>, PathBuf)>> = Mutex::new(Vec::new());
+
+struct DownloadGuard {
+    match_id: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        // 即使 async future 被取消，也能及时置取消标记并移除登记，避免永久 Busy
+        self.cancel.store(true, Ordering::SeqCst);
+        DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _, _)| *id != self.match_id);
+    }
+}
+
+/// 应用退出前取消所有活跃下载，并尽量清理临时 `.dem.part` 文件
+pub fn cancel_all_downloads_and_cleanup() {
+    let entries: Vec<(Arc<AtomicBool>, PathBuf)> = DOWNLOADING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, c, p)| (c.clone(), p.clone()))
+        .collect();
+    for (c, _) in &entries {
+        c.store(true, Ordering::SeqCst);
+    }
+    if !entries.is_empty() {
+        // 给下载线程一点时间看到取消标记并关闭文件句柄，再尽力删掉残留 .part
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        for (_, part) in entries {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+}
 
 /// 下载进度，发给界面（`download-progress` 事件）
 #[derive(Serialize, Clone)]
@@ -271,14 +309,16 @@ pub async fn download_replay(app: AppHandle, match_id: u64) -> Result<(), Downlo
     if dest.is_file() {
         return Ok(());
     }
+    let part = dest.with_extension("dem.part");
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut d = DOWNLOADING.lock().unwrap();
-        if d.iter().any(|(id, _)| *id == match_id) {
+        let mut d = DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner());
+        if d.iter().any(|(id, _, _)| *id == match_id) {
             return Err(DownloadError::Busy);
         }
-        d.push((match_id, cancel.clone()));
+        d.push((match_id, cancel.clone(), part));
     }
+    let _guard = DownloadGuard { match_id, cancel: cancel.clone() };
     crate::log::app(&format!("下载录像 {match_id}"));
     let result = tauri::async_runtime::spawn_blocking(move || {
         let mut report = |p| {
@@ -289,7 +329,6 @@ pub async fn download_replay(app: AppHandle, match_id: u64) -> Result<(), Downlo
     .await
     .map_err(other)
     .and_then(|r| r.map_err(DownloadError::from));
-    DOWNLOADING.lock().unwrap().retain(|(id, _)| *id != match_id);
     crate::log::app(&match &result {
         Ok(()) => format!("录像 {match_id} 下载好了"),
         Err(e) => format!("录像 {match_id} 没下载成功：{}", serde_json::to_string(e).unwrap_or_default()),
@@ -300,34 +339,37 @@ pub async fn download_replay(app: AppHandle, match_id: u64) -> Result<(), Downlo
 /// 取消正在下载的这一场（没在下就什么都不做）。下载线程看到标记就停下、删掉没下完的文件，`download_replay` 返回 Cancelled
 #[tauri::command]
 pub fn cancel_download(match_id: u64) {
-    if let Some((_, c)) = DOWNLOADING.lock().unwrap().iter().find(|(id, _)| *id == match_id) {
+    if let Some((_, c, _)) = DOWNLOADING.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, _, _)| *id == match_id) {
         c.store(true, Ordering::SeqCst);
     }
 }
 
 /// 这场的录像还在不在本地（解析过、还在缓存里也算）。比赛页打开前先问：不在就说明情况、给「重新下载录像」，
 /// 不再只报一句"本地没有这场录像：路径"（2026-11-20 用户：已录视频里的比赛，录像已经删了）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn has_replay(match_id: u64) -> bool {
-    PARSED.lock().unwrap().iter().any(|(id, _)| *id == match_id)
+    PARSED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(id, _)| *id == match_id)
         || replays_dir().is_ok_and(|d| d.join(format!("{match_id}.dem")).is_file())
 }
 
 /// 解析一场录像（有缓存）。解析器递归较深，放到大栈线程里跑
 pub(crate) async fn parsed(match_id: u64) -> Result<Arc<Replay>, String> {
-    if let Some((_, r)) = PARSED.lock().unwrap().iter().find(|(id, _)| *id == match_id) {
+    if let Some((_, r)) = PARSED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, _)| *id == match_id) {
         return Ok(r.clone());
     }
-    let path = replays_dir()?.join(format!("{match_id}.dem"));
-    if !path.is_file() {
-        return Err(crate::uierr::with("err.noReplay", serde_json::json!({ "id": match_id })));
-    }
-    // 不是常规比赛的（活动模式、自定义游戏、不是 10 名玩家，`replay::Summary::regular`）做不了高光，不去解析：
-    // 先看文件信息，早点说清楚。2026-12-13 活动模式的录像 9135259214（4 名玩家）解析库读到一半直接崩，
-    // 比赛页原来只有一句「解析录像时程序出错」
-    if replay::peek(&path).is_ok_and(|s| !s.regular()) {
-        return Err(crate::uierr::key("err.notStandard"));
-    }
+    let path = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let path = replays_dir()?.join(format!("{match_id}.dem"));
+        if !path.is_file() {
+            return Err(crate::uierr::with("err.noReplay", serde_json::json!({ "id": match_id })));
+        }
+        // 不是常规比赛的（活动模式、自定义游戏、不是 10 名玩家）做不了高光，不去解析
+        if replay::peek(&path).is_ok_and(|s| !s.regular()) {
+            return Err(crate::uierr::key("err.notStandard"));
+        }
+        Ok(path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let handle = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || replay::parse(&path))
@@ -341,7 +383,7 @@ pub(crate) async fn parsed(match_id: u64) -> Result<Arc<Replay>, String> {
             None => crate::uierr::detail("err.parseFailed", format!("{e:#}")),
         })?;
     let r = Arc::new(r);
-    let mut cache = PARSED.lock().unwrap();
+    let mut cache = PARSED.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|(id, _)| *id != match_id);
     cache.insert(0, (match_id, r.clone()));
     cache.truncate(KEEP);
@@ -358,7 +400,7 @@ pub fn delete_replays(match_ids: Vec<u64>) -> Result<(), String> {
     let dir = replays_dir()?;
     let paths: Vec<PathBuf> = match_ids.iter().map(|id| dir.join(format!("{id}.dem"))).filter(|p| p.is_file()).collect();
     crate::history::recycle(&paths)?;
-    PARSED.lock().unwrap().retain(|(id, _)| !match_ids.contains(id));
+    PARSED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| !match_ids.contains(id));
     Ok(())
 }
 
@@ -374,9 +416,9 @@ fn score(r: &Replay, board: Option<&[replay::FinalScore]>, player: usize) -> (us
     }
 }
 
-/// 一名玩家的战绩（片头用），和比赛页上的一样
+/// 一名玩家的战绩（片头用），和比赛页上的一样，复用 `final_of` 缓存避免重复读盘
 pub fn kda(r: &Replay, player: usize) -> (usize, usize, usize) {
-    let board = replays_dir().ok().and_then(|d| replay::scoreboard(d.join(format!("{}.dem", r.match_id))).ok());
+    let board = final_of(r.match_id).map(|f| f.scores);
     score(r, board.as_deref(), player)
 }
 
@@ -415,41 +457,45 @@ pub struct MatchInfo {
 #[tauri::command]
 pub async fn open_match(match_id: u64) -> Result<MatchInfo, String> {
     let r = parsed(match_id).await?;
-    let me = crate::account::me();
-    let fin = final_of(match_id);
-    let board = fin.as_ref().map(|f| f.scores.clone());
-    let players: Vec<PlayerRow> = r
-        .players
-        .iter()
-        .map(|p| {
-            let (kills, deaths, assists) = score(&r, board.as_deref(), p.player_id);
-            PlayerRow {
-                id: p.player_id,
-                name: p.name.clone(),
-                hero: hero(&p.hero),
-                team: p.team,
-                kills,
-                deaths,
-                assists,
-                is_me: Some(p.account_id) == me,
-            }
+    tauri::async_runtime::spawn_blocking(move || {
+        let me = crate::account::me();
+        let fin = final_of(match_id);
+        let board = fin.as_ref().map(|f| f.scores.clone());
+        let players: Vec<PlayerRow> = r
+            .players
+            .iter()
+            .map(|p| {
+                let (kills, deaths, assists) = score(&r, board.as_deref(), p.player_id);
+                PlayerRow {
+                    id: p.player_id,
+                    name: p.name.clone(),
+                    hero: hero(&p.hero),
+                    team: p.team,
+                    kills,
+                    deaths,
+                    assists,
+                    is_me: Some(p.account_id) == me,
+                }
+            })
+            .collect();
+        let winner = replay::peek(replays_dir()?.join(format!("{match_id}.dem"))).ok().map(|s| s.winner);
+        let fin = fin.as_ref();
+        Ok(MatchInfo {
+            match_id,
+            // 和列表一样用比赛结束时的游戏时间：录像最后的时钟还多了赛后（2026-12-08，ICxI 对 FL 比赛页 51:19，实际 35:54）
+            duration: fin.and_then(|f| f.duration).or_else(|| r.clock.last().map(|c| c.game_time)).unwrap_or(0.0),
+            radiant_won: winner.filter(|&w| matches!(w, 2 | 3)).map(|w| w == 2),
+            game_mode: r.game_mode,
+            lobby_type: fin.and_then(|f| f.lobby_type).or(r.lobby_type),
+            league: r.league.clone(),
+            team_kills: fin.and_then(|f| f.team_kills),
+            team_names: fin.filter(|_| r.league.is_some()).and_then(|f| f.team_names.clone()),
+            me: players.iter().find(|p| p.is_me).map(|p| p.id),
+            players,
         })
-        .collect();
-    let winner = replay::peek(replays_dir()?.join(format!("{match_id}.dem"))).ok().map(|s| s.winner);
-    let fin = fin.as_ref();
-    Ok(MatchInfo {
-        match_id,
-        // 和列表一样用比赛结束时的游戏时间：录像最后的时钟还多了赛后（2026-12-08，ICxI 对 FL 比赛页 51:19，实际 35:54）
-        duration: fin.and_then(|f| f.duration).or_else(|| r.clock.last().map(|c| c.game_time)).unwrap_or(0.0),
-        radiant_won: winner.map(|w| w == 2),
-        game_mode: r.game_mode,
-        lobby_type: fin.and_then(|f| f.lobby_type).or(r.lobby_type),
-        league: r.league.clone(),
-        team_kills: fin.and_then(|f| f.team_kills),
-        team_names: fin.filter(|_| r.league.is_some()).and_then(|f| f.team_names.clone()),
-        me: players.iter().find(|p| p.is_me).map(|p| p.id),
-        players,
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 片段规则里能在界面上调的几项，和命令行的参数一一对应
@@ -570,62 +616,70 @@ pub async fn plan(match_id: u64, player: usize, rules: Rules, lang: String) -> R
     if player >= r.players.len() {
         return Err(crate::uierr::with("err.noPlayer", serde_json::json!({ "n": player })));
     }
-    let settings = crate::settings::get_settings();
-    // 规则用界面上正在调的；录制速度用这台机器实测的
-    let mut p = rules.params();
-    p.speed = settings.params().speed;
-    let out_dir = PathBuf::from(&settings.out_dir);
-    let exists = |name: &str| out_dir.join(format!("{name}.mp4")).is_file();
-    let n = naming(&lang);
-    let plan = clips::plan(&r, player, &p);
-    let made_files = crate::history::product_files(match_id, player);
-    let products = clips::products(&r, &plan)
-        .iter()
-        .map(|x| {
-            let file_name = x.file_name(&r, &plan, &n);
-            let one = (!x.kind.is_collection() && x.clips.len() == 1).then(|| &plan[x.clips[0]]);
-            // 做过没有看录制记录里有没有这种成品（文件还在），不看文件名：文件名跟着界面语言变，换了语言也要认得出来
-            let made = made_files.get(x.kind.key()).cloned();
-            ProductRow {
-                id: x.id(),
-                kind: x.kind.key(),
-                clips: x.clips.iter().map(|i| i + 1).collect(),
-                picked: x.picked,
-                total: x.total,
-                duration: x.duration(&plan),
-                start: one.map(|c| c.start()),
-                end: one.map(|c| c.end()),
-                generated: made.is_some(),
-                path: made.unwrap_or_else(|| out_dir.join(format!("{file_name}.mp4"))),
-                file_name,
-            }
-        })
-        .collect();
-    let clips = plan
-        .iter()
-        .enumerate()
-        .map(|(i, c)| ClipRow {
-            index: i + 1,
-            start: c.start(),
-            end: c.end(),
-            duration: c.duration(),
-            kind: c.kind.key(),
-            victims: if c.kind == clips::Kind::Kill { &c.kills } else { &c.assists }
-                .iter()
-                .map(|&k| hero(&r.players[r.kills[k].victim].hero))
-                .collect(),
-            assists: if c.kind == clips::Kind::Kill { c.assists.len() } else { 0 },
-            multi_kill: c.multi_kill,
-            kill_streak: c.kill_streak,
-            low_hp: c.low_hp,
-            teamwork: c.teamwork,
-            aegis_steal: c.aegis_steal,
-            file_name: clips::file_name(&r, c, &n),
-            estimated_secs: c.estimated_seconds(&p),
-            recorded: exists(&clips::file_name(&r, c, &n)),
-        })
-        .collect();
-    Ok(PlanInfo { clips, products })
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = crate::settings::current();
+        // 规则用界面上正在调的；录制速度用这台机器实测的
+        let mut p = rules.params();
+        p.speed = settings.params().speed;
+        let out_dir = PathBuf::from(&settings.out_dir);
+        let exists = |name: &str| out_dir.join(format!("{name}.mp4")).is_file();
+        let n = naming(&lang);
+        let plan = clips::plan(&r, player, &p);
+        let made_files = crate::history::product_files(match_id, player);
+        let products = clips::products(&r, &plan)
+            .iter()
+            .map(|x| {
+                let file_name = x.file_name(&r, &plan, &n);
+                let one = (!x.kind.is_collection() && x.clips.len() == 1).then(|| &plan[x.clips[0]]);
+                // 做过没有看录制记录里有没有这种成品（文件还在），不看文件名：文件名跟着界面语言变，换了语言也要认得出来
+                let made = made_files.get(x.kind.key()).cloned();
+                ProductRow {
+                    id: x.id(),
+                    kind: x.kind.key(),
+                    clips: x.clips.iter().map(|i| i + 1).collect(),
+                    picked: x.picked,
+                    total: x.total,
+                    duration: x.duration(&plan),
+                    start: one.map(|c| c.start()),
+                    end: one.map(|c| c.end()),
+                    generated: made.is_some(),
+                    path: made.unwrap_or_else(|| out_dir.join(format!("{file_name}.mp4"))),
+                    file_name,
+                }
+            })
+            .collect();
+        let clips = plan
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let fname = clips::file_name(&r, c, &n);
+                let recorded = exists(&fname);
+                ClipRow {
+                    index: i + 1,
+                    start: c.start(),
+                    end: c.end(),
+                    duration: c.duration(),
+                    kind: c.kind.key(),
+                    victims: if c.kind == clips::Kind::Kill { &c.kills } else { &c.assists }
+                        .iter()
+                        .map(|&k| hero(&r.players[r.kills[k].victim].hero))
+                        .collect(),
+                    assists: if c.kind == clips::Kind::Kill { c.assists.len() } else { 0 },
+                    multi_kill: c.multi_kill,
+                    kill_streak: c.kill_streak,
+                    low_hp: c.low_hp,
+                    teamwork: c.teamwork,
+                    aegis_steal: c.aegis_steal,
+                    file_name: fname,
+                    estimated_secs: c.estimated_seconds(&p),
+                    recorded,
+                }
+            })
+            .collect();
+        Ok(PlanInfo { clips, products })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 读过的英雄显示名，按游戏语言名。读不到（游戏不在）的不记，下次再试
@@ -639,7 +693,10 @@ fn hero_names_for(language: &str) -> HashMap<String, String> {
     }
     let names = game::heroes::names(game_lang).unwrap_or_default();
     if !names.is_empty() {
-        HERO_NAMES.lock().unwrap_or_else(|e| e.into_inner()).push((game_lang, names.clone()));
+        let mut cache = HERO_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.iter().any(|(l, _)| *l == game_lang) {
+            cache.push((game_lang, names.clone()));
+        }
     }
     names
 }
@@ -660,15 +717,18 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// 在资源管理器里打开文件夹或选中文件
-#[tauri::command]
+/// 在资源管理器里打开文件夹或精准选中文件（禁止 UNC / 任意命令行参数；默认输出目录尚未创建时自动建好）
+#[tauri::command(async)]
 pub fn reveal(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    let mut cmd = std::process::Command::new("explorer");
-    if p.is_file() {
-        cmd.arg(format!("/select,{path}"));
-    } else {
-        cmd.arg(&path);
+    let p = PathBuf::from(path.trim());
+    crate::pathutil::reject_unc(&p)?;
+    if !p.exists() {
+        let out_dir = crate::settings::current().out_dir;
+        if !out_dir.trim().is_empty() && crate::pathutil::same_path(&p, std::path::Path::new(out_dir.trim())) {
+            std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+        } else {
+            return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })));
+        }
     }
-    cmd.spawn().map(drop).map_err(|e| e.to_string())
+    crate::pathutil::reveal_in_explorer(&p)
 }

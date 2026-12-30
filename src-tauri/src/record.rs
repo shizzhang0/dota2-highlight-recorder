@@ -8,9 +8,10 @@
 //! 要用户拍板的事（要不要重启游戏）弹一个置顶的小对话框（`prompt` 窗口）；主窗口上同样能回答，哪边先回答都行，另一边跟着收起。
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use game::cancel::{self, Reason};
 use media::ffmpeg::Ffmpeg;
@@ -21,7 +22,13 @@ use tauri_plugin_notification::NotificationExt;
 
 use crate::settings::Settings;
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
+/// 统一的进程活动状态机：消除录制与一键更新并发抢占竞态，并区分更新的“下载中”与“NSIS 安装交接中”
+const ACT_IDLE: u8 = 0;
+const ACT_RECORDING: u8 = 1;
+const ACT_UPDATING_DOWNLOAD: u8 = 2;
+const ACT_UPDATING_INSTALL: u8 = 3;
+
+static ACTIVITY: AtomicU8 = AtomicU8::new(ACT_IDLE);
 /// 上次录完后游戏留着没退
 static GAME_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_QUESTION: AtomicU64 = AtomicU64::new(1);
@@ -29,6 +36,33 @@ static NEXT_QUESTION: AtomicU64 = AtomicU64::new(1);
 static LAST_RESULT: Mutex<Option<Finished>> = Mutex::new(None);
 /// 正在等用户回答的确认请求
 static PENDING: Mutex<Option<(u64, Sender<bool>)>> = Mutex::new(None);
+
+/// 尝试占用“更新下载中”状态；失败返回 `"recording"` 或 `"updating"`
+pub(crate) fn try_begin_update() -> Result<(), &'static str> {
+    match ACTIVITY.compare_exchange(ACT_IDLE, ACT_UPDATING_DOWNLOAD, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => Ok(()),
+        Err(ACT_RECORDING) => Err("recording"),
+        Err(_) => Err("updating"),
+    }
+}
+
+/// 安装包下载完毕即将移交 NSIS 安装器：此时允许主窗口响应关闭请求，避免卡死自动更新
+pub(crate) fn mark_update_installing() {
+    let _ = ACTIVITY.compare_exchange(ACT_UPDATING_DOWNLOAD, ACT_UPDATING_INSTALL, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// 释放更新状态
+pub(crate) fn end_update() {
+    let cur = ACTIVITY.load(Ordering::SeqCst);
+    if cur == ACT_UPDATING_DOWNLOAD || cur == ACT_UPDATING_INSTALL {
+        ACTIVITY.store(ACT_IDLE, Ordering::SeqCst);
+    }
+}
+
+/// 是否正在下载更新包（下载中途阻止误关主窗口；进入 NSIS 安装交接后放行）
+pub(crate) fn is_updating_download() -> bool {
+    ACTIVITY.load(Ordering::SeqCst) == ACT_UPDATING_DOWNLOAD
+}
 
 struct AppHost {
     app: AppHandle,
@@ -48,7 +82,14 @@ impl Host for AppHost {
     fn confirm(&self, ask: &pipeline::Ask) -> bool {
         let id = NEXT_QUESTION.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        *PENDING.lock().unwrap() = Some((id, tx));
+        {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            // 在持锁期间复查取消标记，彻底消除 stop_recording 与 confirm 写入 PENDING 之间的死锁窗口
+            if cancel::pending().is_some() {
+                return false;
+            }
+            *pending = Some((id, tx));
+        }
         // 界面按语言翻译（ui/js/i18n.js 的 uiText）；原句只进日志
         let question = if ask.params.is_null() { crate::uierr::key(ask.key) } else { crate::uierr::with(ask.key, ask.params.clone()) };
         let q = Question { id, question };
@@ -120,10 +161,19 @@ fn hide_overlay(app: &AppHandle) {
     }
 }
 
+/// 取消当前待回答的确认请求：唤醒阻塞中的录制线程、隐藏置顶弹窗，并通知主窗口关闭 `#rec-confirm`
+pub(crate) fn cancel_pending_confirm(app: &AppHandle) {
+    hide_prompt(app);
+    if let Some((id, tx)) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = tx.send(false);
+        let _ = app.emit("record-confirm-done", id);
+    }
+}
+
 /// 回答确认请求（主窗口或置顶对话框）
 #[tauri::command]
 pub fn answer_confirm(app: AppHandle, id: u64, yes: bool) {
-    let mut pending = PENDING.lock().unwrap();
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if pending.as_ref().is_some_and(|(i, _)| *i == id)
         && let Some((_, tx)) = pending.take()
     {
@@ -289,6 +339,28 @@ fn intro_card(app: &AppHandle, r: &replay::Replay, player: usize, n: &clips::Nam
 /// `camera` 是比赛页上选的镜头（存进设置），`lang` 是界面语言（通知和文件名用）。其他设置读当前保存的
 /// 占用录制状态的 RAII 守卫：准备阶段提前出错或后台录制线程 panic 时自动复位，
 /// 防止 `RUNNING` / `RECORDING` 永久卡在 true 导致应用锁死、连窗口都关不掉
+struct WatchGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WatchGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// 占用录制状态的 RAII 守卫：准备阶段提前出错或后台录制线程 panic 时自动复位，
+/// 防止 `ACTIVITY` / `compilation::RECORDING` 永久卡住导致应用锁死、连窗口都关不掉
 struct RunGuard {
     app: AppHandle,
     match_id: u64,
@@ -296,28 +368,45 @@ struct RunGuard {
     lang: String,
     started: bool,
     active: bool,
+    watch: Option<WatchGuard>,
 }
 
 impl RunGuard {
-    fn acquire(app: AppHandle, match_id: u64, compilation: bool, lang: String) -> Result<Self, String> {
-        if crate::updater::is_updating() {
-            return Err(crate::uierr::key("err.updating"));
+    fn acquire(app: AppHandle, match_id: u64, compilation: bool, lang: String) -> Result<(Self, Option<crate::compilation::Draft>), String> {
+        match ACTIVITY.compare_exchange(ACT_IDLE, ACT_RECORDING, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {}
+            Err(ACT_RECORDING) => return Err(crate::uierr::key("err.alreadyRecording")),
+            Err(_) => return Err(crate::uierr::key("err.updating")),
         }
-        if RUNNING.swap(true, Ordering::SeqCst) {
-            return Err(crate::uierr::key("err.alreadyRecording"));
-        }
-        if compilation {
-            crate::compilation::RECORDING.store(true, Ordering::SeqCst);
-        }
-        Ok(Self { app, match_id, compilation, lang, started: false, active: true })
+        let draft = if compilation {
+            match crate::compilation::begin_recording() {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    ACTIVITY.store(ACT_IDLE, Ordering::SeqCst);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        Ok((Self { app, match_id, compilation, lang, started: false, active: true, watch: None }, draft))
     }
 
-    fn mark_started(&mut self) {
+    fn mark_started(&mut self, watch: WatchGuard) {
         self.started = true;
+        self.watch = Some(watch);
     }
 
-    fn disarm(&mut self) {
+    fn finish(mut self, finished: Finished) {
         self.active = false;
+        if self.compilation {
+            crate::compilation::end_recording();
+        }
+        if let Some(mut w) = self.watch.take() {
+            w.stop_and_join();
+        }
+        cancel_pending_confirm(&self.app);
+        finish_run(&self.app, finished, &self.lang);
     }
 }
 
@@ -327,12 +416,12 @@ impl Drop for RunGuard {
             return;
         }
         if self.compilation {
-            crate::compilation::RECORDING.store(false, Ordering::SeqCst);
+            crate::compilation::end_recording();
         }
-        if let Some((_, tx)) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(false);
+        if let Some(mut w) = self.watch.take() {
+            w.stop_and_join();
         }
-        hide_prompt(&self.app);
+        cancel_pending_confirm(&self.app);
         if self.started {
             pipeline::applog::write("录制", "录制线程异常退出（panic），自动恢复应用状态");
             let finished = Finished {
@@ -354,9 +443,19 @@ impl Drop for RunGuard {
             };
             finish_run(&self.app, finished, &self.lang);
         } else {
-            RUNNING.store(false, Ordering::SeqCst);
+            ACTIVITY.store(ACT_IDLE, Ordering::SeqCst);
         }
     }
+}
+
+fn dedup_vec<T: PartialEq>(items: Vec<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -371,88 +470,94 @@ pub async fn start_recording(
     compile: bool,
     lang: String,
 ) -> Result<(), String> {
+    let clips = dedup_vec(clips);
+    let products = dedup_vec(products);
     if clips.is_empty() && products.is_empty() {
         return Err(crate::uierr::key("err.noClips"));
     }
-    let mut guard = RunGuard::acquire(app.clone(), match_id, false, lang.clone())?;
+    let (mut guard, _) = RunGuard::acquire(app.clone(), match_id, false, lang.clone())?;
     *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let custom = products.is_empty();
+    let app_prep = app.clone();
+    let lang_prep = lang.clone();
     let prepared = async {
-        let mut settings = crate::settings::get_settings();
-        if settings.camera != camera || (custom && settings.compile != compile) {
-            settings.camera = camera;
-            if custom {
-                settings.compile = compile;
-            }
-            crate::settings::save_settings(settings.clone())?;
-        }
-        // ffmpeg 随安装包附带，设置页不再让用户填（2026-11-11 用户定：普通用户不会关心）。
-        // settings.json 里的 ffmpeg 字段和环境变量 D2HR_FFMPEG 还认，只给开发用
-        let ffmpeg = settings.ffmpeg.trim();
-        let ff = Ffmpeg::locate((!ffmpeg.is_empty()).then(|| std::path::Path::new(ffmpeg)))
-            .map_err(|_| crate::uierr::key("err.noFfmpeg"))?;
         let r = crate::matches::parsed(match_id).await?;
         if player >= r.players.len() {
             return Err(crate::uierr::with("err.noPlayer", serde_json::json!({ "n": player })));
         }
-        let p = settings.params();
-        let plan = clips::plan(&r, player, &p);
-        // 文件名跟着界面语言（2026-11-22 起）
-        let n = crate::matches::naming(&lang);
-        let pick = |i: usize, clip: &clips::Clip| Selected { index: i, clip: clip.clone(), name: clips::file_name(&r, clip, &n) };
-        let card = intro_card(&app, &r, player, &n);
-        let intro = |kind: &str| Some(media::intro::Card { kind: kind.replace('_', " "), ..card.clone() });
-        let (selected, outputs, metas) = if custom {
-            let selected: Vec<Selected> = clips
-                .iter()
-                .map(|&i| plan.get(i.wrapping_sub(1)).map(|c| pick(i, c)).ok_or_else(|| crate::uierr::with("err.noClip", serde_json::json!({ "n": i }))))
-                .collect::<Result<_, _>>()?;
-            let (outputs, metas) = if compile && selected.len() > 1 {
-                let name = crate::history::free_custom_name(std::path::Path::new(&settings.out_dir), &clips::custom_file_name(&r, player, &n));
-                let label = match n.lang {
-                    clips::Lang::Zh => "自定义集锦",
-                    clips::Lang::En => "Custom highlights",
+        tauri::async_runtime::spawn_blocking(move || {
+            let settings = crate::settings::update(|s| {
+                s.camera = camera;
+                if custom {
+                    s.compile = compile;
+                }
+            })?;
+            // ffmpeg 随安装包附带，设置页不再让用户填（2026-11-11 用户定：普通用户不会关心）。
+            // settings.json 里的 ffmpeg 字段和环境变量 D2HR_FFMPEG 还认，只给开发用
+            let ffmpeg = settings.ffmpeg.trim();
+            let ff = Ffmpeg::locate((!ffmpeg.is_empty()).then(|| std::path::Path::new(ffmpeg)))
+                .map_err(|_| crate::uierr::key("err.noFfmpeg"))?;
+            let p = settings.params();
+            let plan = clips::plan(&r, player, &p);
+            // 文件名跟着界面语言（2026-11-22 起）
+            let n = crate::matches::naming(&lang_prep);
+            let pick = |i: usize, clip: &clips::Clip| Selected { index: i, clip: clip.clone(), name: clips::file_name(&r, clip, &n) };
+            let card = intro_card(&app_prep, &r, player, &n);
+            let intro = |kind: &str| Some(media::intro::Card { kind: kind.replace('_', " "), ..card.clone() });
+            let (selected, outputs, metas) = if custom {
+                let selected: Vec<Selected> = clips
+                    .iter()
+                    .map(|&i| plan.get(i.wrapping_sub(1)).map(|c| pick(i, c)).ok_or_else(|| crate::uierr::with("err.noClip", serde_json::json!({ "n": i }))))
+                    .collect::<Result<_, _>>()?;
+                let (outputs, metas) = if compile && selected.len() > 1 {
+                    let name = crate::history::free_custom_name(std::path::Path::new(&settings.out_dir), &clips::custom_file_name(&r, player, &n));
+                    let label = match n.lang {
+                        clips::Lang::Zh => "自定义集锦",
+                        clips::Lang::En => "Custom highlights",
+                    };
+                    let parts = (0..selected.len()).map(pipeline::Part::whole).collect();
+                    (vec![pipeline::Output { name, parts, intro: intro(label) }], vec![ProductMeta { kind: "custom".into(), start: None, end: None }])
+                } else {
+                    (Vec::new(), Vec::new())
                 };
-                let parts = (0..selected.len()).map(pipeline::Part::whole).collect();
-                (vec![pipeline::Output { name, parts, intro: intro(label) }], vec![ProductMeta { kind: "custom".into(), start: None, end: None }])
+                (selected, outputs, metas)
             } else {
-                (Vec::new(), Vec::new())
+                let all = clips::products(&r, &plan);
+                let chosen: Vec<&clips::Product> = products
+                    .iter()
+                    .map(|id| all.iter().find(|x| x.id() == *id).ok_or_else(|| crate::uierr::with("err.noProduct", serde_json::json!({ "id": id }))))
+                    .collect::<Result<_, _>>()?;
+                // 用到的片段合起来按时间排，共用的只录一次
+                let mut used: Vec<usize> = chosen.iter().flat_map(|x| x.clips.iter().copied()).collect();
+                used.sort_unstable();
+                used.dedup();
+                let selected = used.iter().map(|&i| pick(i + 1, &plan[i])).collect();
+                let outputs = chosen
+                    .iter()
+                    .map(|x| pipeline::Output {
+                        name: x.file_name(&r, &plan, &n),
+                        parts: x
+                            .clips
+                            .iter()
+                            .map(|&c| pipeline::Part { index: used.iter().position(|&u| u == c).expect("在 used 里"), range: x.part(&plan, c) })
+                            .collect(),
+                        intro: intro(x.kind.file_label(n.lang)),
+                    })
+                    .collect();
+                let metas = chosen
+                    .iter()
+                    .map(|x| {
+                        let one = (!x.kind.is_collection() && x.clips.len() == 1).then(|| &plan[x.clips[0]]);
+                        ProductMeta { kind: x.kind.key().into(), start: one.map(|c| c.start()), end: one.map(|c| c.end()) }
+                    })
+                    .collect();
+                (selected, outputs, metas)
             };
-            (selected, outputs, metas)
-        } else {
-            let all = clips::products(&r, &plan);
-            let chosen: Vec<&clips::Product> = products
-                .iter()
-                .map(|id| all.iter().find(|x| x.id() == *id).ok_or_else(|| crate::uierr::with("err.noProduct", serde_json::json!({ "id": id }))))
-                .collect::<Result<_, _>>()?;
-            // 用到的片段合起来按时间排，共用的只录一次
-            let mut used: Vec<usize> = chosen.iter().flat_map(|x| x.clips.iter().copied()).collect();
-            used.sort_unstable();
-            used.dedup();
-            let selected = used.iter().map(|&i| pick(i + 1, &plan[i])).collect();
-            let outputs = chosen
-                .iter()
-                .map(|x| pipeline::Output {
-                    name: x.file_name(&r, &plan, &n),
-                    parts: x
-                        .clips
-                        .iter()
-                        .map(|&c| pipeline::Part { index: used.iter().position(|&u| u == c).expect("在 used 里"), range: x.part(&plan, c) })
-                        .collect(),
-                    intro: intro(x.kind.file_label(n.lang)),
-                })
-                .collect();
-            let metas = chosen
-                .iter()
-                .map(|x| {
-                    let one = (!x.kind.is_collection() && x.clips.len() == 1).then(|| &plan[x.clips[0]]);
-                    ProductMeta { kind: x.kind.key().into(), start: one.map(|c| c.start()), end: one.map(|c| c.end()) }
-                })
-                .collect();
-            (selected, outputs, metas)
-        };
-        let o = options(&settings, outputs);
-        Ok::<_, String>((o, ff, r, p, selected, metas))
+            let o = options(&settings, outputs);
+            Ok::<_, String>((o, ff, r, p, selected, metas))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     .await;
     let (o, ff, r, p, selected, metas) = match prepared {
@@ -464,13 +569,11 @@ pub async fn start_recording(
     };
 
     cancel::reset();
-    guard.mark_started();
     let estimated_secs: f32 = selected.iter().map(|s| s.clip.estimated_seconds(&p)).sum();
     let videos = o.outputs.iter().map(|x| x.name.clone()).collect();
     let _ = app.emit("record-started", Started { clips: selected.len(), estimated_secs, videos });
-    watch(&app);
+    guard.mark_started(watch(&app));
     std::thread::spawn(move || {
-        let mut guard = guard;
         let host = AppHost { app: app.clone() };
         let time = crate::matches::now();
         let report = pipeline::run(&host, &r, player, &selected, &ff, &o);
@@ -556,23 +659,24 @@ pub async fn start_recording(
             game_open,
             speed: report.speed,
         };
-        guard.disarm();
-        finish_run(&app, finished, &lang);
+        guard.finish(finished);
     });
     Ok(())
 }
 
 /// 录制期间：进度窗跟着 Dota 窗口走（游戏一启动就出现）；点了停止就告诉界面"正在停下"（恢复设置要几秒）；
-/// 拦下了用户的操作就告诉进度窗，让用户知道"点了没用、也不影响录制"。录完（`RUNNING` 变 false）就停
-fn watch(app: &AppHandle) {
+/// 拦下了用户的操作就告诉进度窗，让用户知道"点了没用、也不影响录制"。每轮用独立 stop 标记，结束后由 `WatchGuard` join 回收
+fn watch(app: &AppHandle) -> WatchGuard {
     let watcher = app.clone();
-    std::thread::spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let handle = std::thread::spawn(move || {
         let (mut stopping, mut blocked, mut overlay_at) = (false, 0, None);
-        while RUNNING.load(Ordering::SeqCst) {
+        while !stop2.load(Ordering::SeqCst) {
             if !stopping && cancel::pending().is_some() {
                 stopping = true;
                 let _ = watcher.emit("record-stopping", crate::uierr::key("rec.result.stoppedManual"));
-                hide_prompt(&watcher);
+                cancel_pending_confirm(&watcher);
             }
             let now = game::input_guard::blocked();
             if now != blocked {
@@ -583,6 +687,7 @@ fn watch(app: &AppHandle) {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
     });
+    WatchGuard { stop, handle: Some(handle) }
 }
 
 /// 记下这台机器的录制速度，下次估耗时用（明显不合理的不要）。
@@ -593,16 +698,13 @@ fn keep_speed(report: &pipeline::Report) {
     }
 }
 
-/// 录制结束：记下结果、告诉界面、收起进度窗、弹通知
+/// 录制结束：记下结果、告诉界面、收起进度窗、释放活动状态、弹通知（调用前 `WatchGuard` 已 join，不会再把浮层弹回来）
 fn finish_run(app: &AppHandle, finished: Finished, lang: &str) {
     *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished.clone());
-    // 主窗口显示这场比赛的录制详情；不抢前台（用户可能在用别的程序），点通知或任务栏图标就能看到。
-    // 先发给界面、收起进度窗，再释放 RUNNING：避免紧接着开始下一轮录制时被上一轮的 hide_overlay 误关浮层
     pipeline::applog::write("录制", &format!("告诉界面录完了：{}", if finished.compilation { "合集".to_owned() } else { format!("比赛 {}", finished.match_id) }));
     let _ = app.emit("record-finished", finished.clone());
-    // 进度窗录完立刻收起：结果在主窗口和系统通知里（留几秒的话会浮在用户正在用的程序上，2026-11-10 用户定）
     hide_overlay(app);
-    RUNNING.store(false, Ordering::SeqCst);
+    ACTIVITY.store(ACT_IDLE, Ordering::SeqCst);
     notify(app, &finished, lang);
     pipeline::applog::write("录制", "收起进度窗、弹完通知");
 }
@@ -615,25 +717,28 @@ fn finish_run(app: &AppHandle, finished: Finished, lang: &str) {
 #[tauri::command]
 pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bool, lang: String) -> Result<(), String> {
     use crate::compilation as cmp;
-    let mut guard = RunGuard::acquire(app.clone(), 0, true, lang.clone())?;
+    let (mut guard, draft) = RunGuard::acquire(app.clone(), 0, true, lang.clone())?;
+    let draft = draft.expect("compilation acquire returns draft");
     *LAST_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let prepared = async {
-        let draft = cmp::load();
-        let all = || draft.groups.iter().flat_map(|g| &g.clips);
-        if all().next().is_none() || (only_recorded && !all().any(cmp::Piece::recorded)) {
-            return Err(crate::uierr::key("err.noClips"));
-        }
-        // 只用已录的合成时只算录好的
-        if all().filter(|c| !only_recorded || c.recorded()).map(cmp::Piece::duration).sum::<f32>() > cmp::MAX_SECS + 0.5 {
-            return Err(crate::uierr::key("err.compilationTooLong"));
-        }
-        let mut settings = crate::settings::get_settings();
-        if settings.camera != camera {
-            settings.camera = camera;
-            crate::settings::save_settings(settings.clone())?;
-        }
-        let ffmpeg = settings.ffmpeg.trim();
-        let ff = Ffmpeg::locate((!ffmpeg.is_empty()).then(|| std::path::Path::new(ffmpeg))).map_err(|_| crate::uierr::key("err.noFfmpeg"))?;
+        let (draft, settings, ff) = tauri::async_runtime::spawn_blocking(move || {
+            let all = || draft.groups.iter().flat_map(|g| &g.clips);
+            if all().next().is_none() || (only_recorded && !all().any(cmp::Piece::recorded)) {
+                return Err(crate::uierr::key("err.noClips"));
+            }
+            // 只用已录的合成时只算录好的
+            if all().filter(|c| !only_recorded || c.recorded()).map(cmp::Piece::duration).sum::<f32>() > cmp::MAX_SECS + 0.5 {
+                return Err(crate::uierr::key("err.compilationTooLong"));
+            }
+            let settings = crate::settings::update(|s| {
+                s.camera = camera;
+            })?;
+            let ffmpeg = settings.ffmpeg.trim();
+            let ff = Ffmpeg::locate((!ffmpeg.is_empty()).then(|| std::path::Path::new(ffmpeg))).map_err(|_| crate::uierr::key("err.noFfmpeg"))?;
+            Ok::<_, String>((draft, settings, ff))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         // 要录的：还没录好的片段，按场次；片段序号是合集里的序号（从 1 连着数）
         let mut jobs = Vec::new();
         let mut n = 0;
@@ -661,7 +766,6 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
     };
 
     cancel::reset();
-    guard.mark_started();
     let p = settings.params();
     let n = crate::matches::naming(&lang);
     let out_dir = PathBuf::from(&settings.out_dir);
@@ -670,9 +774,8 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
     let to_record: usize = jobs.iter().map(|j| j.2.len()).sum();
     let estimated_secs: f32 = jobs.iter().flat_map(|j| &j.2).map(|s| s.clip.estimated_seconds(&p)).sum::<f32>() + 30.0 * (jobs.len() as f32 - 1.0).max(0.0);
     let _ = app.emit("record-started", Started { clips: to_record, estimated_secs, videos: vec![name.clone()] });
-    watch(&app);
+    guard.mark_started(watch(&app));
     std::thread::spawn(move || {
-        let mut guard = guard;
         let host = AppHost { app: app.clone() };
         let started = std::time::Instant::now();
         let mut o = options(&settings, Vec::new());
@@ -788,9 +891,7 @@ pub async fn start_compilation(app: AppHandle, camera: String, only_recorded: bo
             speed: report.as_ref().and_then(|r| r.speed),
             products: usize::from(made.is_some()),
         };
-        cmp::RECORDING.store(false, Ordering::SeqCst);
-        guard.disarm();
-        finish_run(&app, finished, &lang);
+        guard.finish(finished);
     });
     Ok(())
 }
@@ -800,9 +901,12 @@ fn piece_at(d: &crate::compilation::Draft, i: usize) -> Option<&crate::compilati
     d.groups.iter().flat_map(|g| &g.clips).nth(i.checked_sub(1)?)
 }
 
-/// 让录制用的游戏退出（导航栏的"退出"）
+/// 让录制用的游戏退出（导航栏的"退出"）；录制中禁止直接杀游戏
 #[tauri::command(async)]
 pub fn quit_game() -> Result<(), String> {
+    if is_recording() {
+        return Err(crate::uierr::key("err.alreadyRecording"));
+    }
     game::netcon::send_once(2121, "quit").map_err(|e| format!("{e:#}"))?;
     GAME_OPEN.store(false, Ordering::SeqCst);
     Ok(())
@@ -821,16 +925,12 @@ pub fn game_open() -> bool {
 #[tauri::command]
 pub fn stop_recording(app: AppHandle) {
     cancel::request(Reason::Stop);
-    hide_prompt(&app);
-    // 正在等确认的话当作"不同意"
-    if let Some((_, tx)) = PENDING.lock().unwrap().take() {
-        let _ = tx.send(false);
-    }
+    cancel_pending_confirm(&app);
 }
 
 #[tauri::command]
 pub fn is_recording() -> bool {
-    RUNNING.load(Ordering::SeqCst)
+    ACTIVITY.load(Ordering::SeqCst) == ACT_RECORDING
 }
 
 /// 上一次录制的结果；还在录或者这次启动后没录过为 None。界面录完没收到 `record-finished` 时用（record.js）
@@ -841,7 +941,7 @@ pub fn record_result() -> Option<Finished> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_webp;
+    use super::*;
 
     #[test]
     fn only_webp_counts() {
@@ -851,5 +951,26 @@ mod tests {
         let page = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/index.html")).unwrap();
         assert!(!is_webp(&page));
         assert!(!is_webp(b"RIFF"));
+    }
+
+    #[test]
+    fn activity_state_machine_enforces_recording_and_update_mutex() {
+        // 确保从空闲态开始并测试下载 -> 安装交接 -> 释放完整流转
+        ACTIVITY.store(ACT_IDLE, Ordering::SeqCst);
+        assert!(try_begin_update().is_ok());
+        assert!(is_updating_download());
+        assert_eq!(try_begin_update(), Err("updating"));
+
+        mark_update_installing();
+        assert!(!is_updating_download());
+        assert_eq!(try_begin_update(), Err("updating"));
+
+        end_update();
+        assert_eq!(ACTIVITY.load(Ordering::SeqCst), ACT_IDLE);
+
+        // 录制占用时拒绝更新
+        ACTIVITY.store(ACT_RECORDING, Ordering::SeqCst);
+        assert_eq!(try_begin_update(), Err("recording"));
+        ACTIVITY.store(ACT_IDLE, Ordering::SeqCst);
     }
 }

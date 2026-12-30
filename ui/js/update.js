@@ -79,14 +79,15 @@ export function isInstalling() { return installing; }
 export async function installUpdate(onProgress) {
   if (installing) return "updating";
   installing = true;
-  const off = await window.__TAURI__.event.listen("update-progress", (e) => onProgress?.(e.payload.downloaded, e.payload.total));
+  let off = null;
   try {
+    off = await window.__TAURI__.event.listen("update-progress", (e) => onProgress?.(e.payload.downloaded, e.payload.total));
     await invoke("update_install");
     return "unknown";
   } catch (e) {
     return String(e);
   } finally {
     installing = false;
-    off();
+    off?.();
   }
 }

@@ -24,5 +24,6 @@ Desktop.ini
 /target/
 /src-tauri/gen/
 
-# 打包产物、下载的 ffmpeg（tools/release.py）
+# 打包产物、下载的 ffmpeg（tools/release.py）与本地 Tauri CLI 依赖
 /dist/
+/node_modules/

@@ -18,7 +18,7 @@ function answer(yes) {
   if (!current) return;
   const p = current;
   current = null;
-  invoke("answer_confirm", { id: p.id, yes });
+  invoke("answer_confirm", { id: p.id, yes }).catch(() => {});
 }
 
 async function start() {
@@ -26,8 +26,14 @@ async function start() {
   await loadLang(resolve(settings.language));
   $("yes").addEventListener("click", () => answer(true));
   $("no").addEventListener("click", () => answer(false));
-  window.__TAURI__.event.listen("language-changed", async (e) => { await loadLang(e.payload); });
-  window.__TAURI__.event.listen("prompt-show", (e) => show(e.payload));
+  window.__TAURI__.event.listen("language-changed", async (e) => {
+    await loadLang(e.payload);
+    if (current) show(current);
+  }).catch(() => {});
+  window.__TAURI__.event.listen("prompt-show", (e) => show(e.payload)).catch(() => {});
+  window.__TAURI__.event.listen("record-confirm-done", (e) => {
+    if (current?.id === e.payload) current = null;
+  }).catch(() => {});
 }
 
 start();

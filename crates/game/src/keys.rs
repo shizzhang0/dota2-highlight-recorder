@@ -50,29 +50,26 @@ fn default_key(player: usize) -> u16 {
     b'0' as u16 + ((player + 1) % 10) as u16
 }
 
-fn load() -> Result<[u16; 10], String> {
-    let Some(account) = crate::steam::me() else {
-        return Ok(std::array::from_fn(default_key));
-    };
-    let path = crate::steam::dota_user_dir(account).map_err(|e| e.to_string())?.join(r"remote\cfg\dotakeys_personal.lst");
-    // 没有这个文件说明用户没改过任何热键
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(std::array::from_fn(default_key));
-    };
-    let mut keys = [0; 10];
-    for (player, key) in keys.iter_mut().enumerate() {
-        let action = format!("SpectatorCameraFocusPlayer{}", player + 1);
-        let name = crate::steam::kv_path(&text, &["Keys", &action, "Key"]);
-        if let Some(m) = crate::steam::kv_path(&text, &["Keys", &action, "Modifier"]) {
-            return Err(format!("观战热键「追踪第 {} 号玩家」带了修饰键 {m}，程序发不出组合键，请在游戏的热键设置里改成单个键", player + 1));
-        }
-        *key = match name {
-            // 文件里没写这一项就是默认键
-            None => default_key(player),
-            Some(n) => vk(&n).ok_or(format!("认不出观战热键「追踪第 {} 号玩家」的键 {n}，请在游戏的热键设置里改成字母或数字键", player + 1))?,
-        };
+fn parse_player_key(text: &str, player: usize) -> Result<u16> {
+    let action = format!("SpectatorCameraFocusPlayer{}", player + 1);
+    if let Some(m) = crate::steam::kv_path(text, &["Keys", &action, "Modifier"]).filter(|m| !m.trim().is_empty()) {
+        return Err(anyhow!("观战热键「追踪第 {} 号玩家」带了修饰键 {m}，程序发不出组合键，请在游戏的热键设置里改成单个键", player + 1));
     }
-    Ok(keys)
+    match crate::steam::kv_path(text, &["Keys", &action, "Key"]).filter(|n| !n.trim().is_empty()) {
+        // 文件里没写这一项就是默认键
+        None => Ok(default_key(player)),
+        Some(n) => vk(&n).ok_or_else(|| anyhow!("认不出观战热键「追踪第 {} 号玩家」的键 {n}，请在游戏的热键设置里改成字母或数字键", player + 1)),
+    }
+}
+
+fn parse_fog_key(text: &str, action: &str, default: u16) -> Result<u16> {
+    if let Some(m) = crate::steam::kv_path(text, &["Keys", action, "Modifier"]).filter(|m| !m.trim().is_empty()) {
+        return Err(anyhow!("观战热键「{action}」带了修饰键 {m}，程序发不出组合键，请在游戏的热键设置里改成单个键"));
+    }
+    match crate::steam::kv_path(text, &["Keys", action, "Key"]).filter(|n| !n.trim().is_empty()) {
+        None => Ok(default),
+        Some(n) => vk(&n).ok_or_else(|| anyhow!("认不出观战热键「{action}」的键 {n}")),
+    }
 }
 
 /// 只看 `team` 一方视野（迷雾）用的虚拟键码：`SpectatorFOWRadient`（游戏里就是这么拼的）/ `SpectatorFOWDire`，
@@ -88,18 +85,53 @@ pub fn fog(team: crate::spectator::Team) -> Result<u16> {
     else {
         return Ok(default);
     };
-    if let Some(m) = crate::steam::kv_path(&text, &["Keys", action, "Modifier"]) {
-        return Err(anyhow!("观战热键「{action}」带了修饰键 {m}，程序发不出组合键，请在游戏的热键设置里改成单个键"));
-    }
-    match crate::steam::kv_path(&text, &["Keys", action, "Key"]) {
-        None => Ok(default),
-        Some(n) => vk(&n).ok_or_else(|| anyhow!("认不出观战热键「{action}」的键 {n}")),
-    }
+    parse_fog_key(&text, action, default)
 }
 
-/// 追踪玩家 `player`（0–9）用的虚拟键码。每次调用现读热键文件（小文件，不到 1ms），
+/// 追踪玩家 `player`（0–9）用的虚拟键码。每次只解析目标玩家那一个槽位（不因其他未用槽位报错），
 /// 长期运行的桌面应用里换 Steam 账号或在游戏里改完热键后不用重启软件
 pub fn focus_player(player: usize) -> Result<u16> {
-    let keys = load().map_err(|e| anyhow!("{e}"))?;
-    keys.get(player).copied().ok_or_else(|| anyhow!("玩家序号 {player} 超出 0–9"))
+    if player >= 10 {
+        return Err(anyhow!("玩家序号 {player} 超出 0–9"));
+    }
+    let Some(account) = crate::steam::me() else {
+        return Ok(default_key(player));
+    };
+    let path = crate::steam::dota_user_dir(account)?.join(r"remote\cfg\dotakeys_personal.lst");
+    // 没有这个文件说明用户没改过任何热键
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(default_key(player));
+    };
+    parse_player_key(&text, player)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_player_only_checks_target_slot_and_ignores_empty_modifier() {
+        let cfg = r#"
+"KeyBindings"
+{
+    "Keys"
+    {
+        "SpectatorCameraFocusPlayer1"
+        {
+            "Key" "Q"
+            "Modifier" ""
+        }
+        "SpectatorCameraFocusPlayer2"
+        {
+            "Key" "W"
+            "Modifier" "ALT"
+        }
+    }
+}
+"#;
+        // 槽位 0 不受槽位 1 的 ALT 修饰键影响，空 Modifier 不误报
+        assert_eq!(parse_player_key(cfg, 0).unwrap(), b'Q' as u16);
+        assert!(parse_player_key(cfg, 1).is_err());
+        assert_eq!(parse_player_key(cfg, 9).unwrap(), b'0' as u16);
+    }
 }

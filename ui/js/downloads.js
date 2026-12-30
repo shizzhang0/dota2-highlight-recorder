@@ -5,7 +5,7 @@
 // - 不跨重启保留：关掉应用列表就没了，下好的录像本来就在比赛录像里。
 // 原来（2026-11-10 起）一次只能下一场，进度和取消按钮挤在输入框旁边，下载期间输入框锁住，下完自动跳进比赛页
 import * as api from "./api.js";
-import { t } from "./i18n.js";
+import { t, uiText } from "./i18n.js";
 import { el } from "./format.js";
 
 /** 同时下载的场数（2026-12-02 用户：2 场有点少） */
@@ -19,7 +19,7 @@ export function downloadError(e, id) {
     case "expired": return t("home.err.expired");
     case "busy": return t("home.err.busy");
     case "cancelled": return t("home.dl.cancelled");
-    default: return t("home.err.other", { error: e?.message ?? String(e) });
+    default: return t("home.err.other", { error: uiText(e?.message ?? String(e)) });
   }
 }
 
@@ -30,8 +30,11 @@ const changeHandlers = new Set();
 const doneHandlers = new Set();
 let listening = null;
 
-/** 列表变了就通知（导航栏按钮、下拉列表重画） */
-export const onChange = (fn) => changeHandlers.add(fn);
+/** 列表变了就通知（导航栏按钮、下拉列表重画）；返回取消订阅的函数 */
+export function onChange(fn) {
+  changeHandlers.add(fn);
+  return () => changeHandlers.delete(fn);
+}
 /** 有一场下好了：比赛录像页拿来刷新列表。返回取消订阅的函数 */
 export function onDone(fn) {
   doneHandlers.add(fn);
@@ -104,7 +107,7 @@ async function start(it) {
 export function cancel(id) {
   const it = items.find((x) => x.id === String(id));
   if (!it) return;
-  if (it.state === "running") return api.cancelDownload(Number(it.id));
+  if (it.state === "running") return api.cancelDownload(Number(it.id)).catch(() => {});
   if (it.state === "queued") it.state = "cancelled";
   changed();
 }

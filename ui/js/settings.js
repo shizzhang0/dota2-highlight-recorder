@@ -8,7 +8,7 @@ import { appVersion, checkUpdate, installUpdate, isInstalled, isInstalling, last
 import { recordingMatch } from "./record.js";
 
 /** 「关于」：版本号、检查更新、一键更新。不属于表单，不参与"有没有改过" */
-function aboutRow(row) {
+function aboutRow(row, onCleanup) {
   const version = el("span", { class: "muted" });
   const status = el("span", { class: "muted" });
   const checkBtn = el("button", { type: "button" }, t("upd.check"));
@@ -17,7 +17,6 @@ function aboutRow(row) {
   const mb = (n) => (n / 1e6).toFixed(1);
 
   const show = (r) => {
-    if (!checkBtn.isConnected && r) return false;
     actionBtn.hidden = true;
     checkBtn.disabled = r?.state === "checking";
     status.className = "muted";
@@ -29,6 +28,7 @@ function aboutRow(row) {
       status.className = "upd-new";
       status.textContent = t("upd.new", { version: r.version });
       isInstalled().then((installed) => {
+        if (!checkBtn.isConnected) return;
         actionBtn.hidden = false;
         actionBtn.textContent = t(installed ? "upd.install" : "upd.download");
         // 录制中或已在下载更新时不让再点
@@ -36,10 +36,9 @@ function aboutRow(row) {
         actionBtn.disabled = busy;
         actionBtn.title = !busy ? "" : isInstalling() ? t("upd.updating") : t("upd.recording");
         if (installed && isInstalling()) status.textContent = t("upd.updating");
-        actionBtn.onclick = installed ? install : openReleasePage;
+        actionBtn.onclick = installed ? install : () => openReleasePage().catch((e) => alert(e.message ?? String(e)));
       });
     }
-    return true;
   };
   const install = async () => {
     actionBtn.disabled = checkBtn.disabled = true;
@@ -51,21 +50,27 @@ function aboutRow(row) {
     // 走到这里就是没装上
     checkBtn.disabled = false;
     actionBtn.disabled = false;
-    status.className = "error";
+    status.className = err === "none" ? "muted" : "error";
     status.textContent = err === "recording" ? t("upd.recording")
       : err === "updating" ? t("upd.updating")
       : err === "portable" ? t("upd.portable")
+      : err === "none" ? t("upd.latest")
       : t("upd.err", { error: err });
   };
   checkBtn.addEventListener("click", () => checkUpdate());
   appVersion().then((v) => { version.textContent = `v${v}`; }).catch(() => {});
-  const off = onUpdate((r) => { if (!show(r)) off(); });
+  const off = onUpdate((r) => {
+    if (!checkBtn.isConnected) return off();
+    show(r);
+  });
+  onCleanup?.(off);
   show(lastUpdate());
   return row(t("upd.version"), version, control);
 }
 
-/** 当前设置页表单上的值；不在设置页时为 null */
+/** 当前设置页表单上的值与错误提示句柄；不在设置页时为 null */
 let form = null;
+let formCtrl = null;
 
 /** 表单上的值和已保存的不一样 */
 export function settingsDirty() {
@@ -84,6 +89,7 @@ async function saveForm() {
 export function leaveSettings(dialog, onSaved) {
   if (!settingsDirty()) {
     form = null;
+    formCtrl = null;
     return Promise.resolve(true);
   }
   return new Promise((done) => {
@@ -92,10 +98,19 @@ export function leaveSettings(dialog, onSaved) {
       dialog.removeEventListener("cancel", onCancel);
       dialog.close();
       if (choice === "save") {
-        await saveForm();
-        await onSaved?.();
+        try {
+          await saveForm();
+          await onSaved?.();
+        } catch (e) {
+          formCtrl?.showSaveError(e);
+          done(false);
+          return;
+        }
       }
-      if (choice !== "stay") form = null;
+      if (choice !== "stay") {
+        form = null;
+        formCtrl = null;
+      }
       done(choice !== "stay");
     };
     dialog.replaceChildren(
@@ -116,7 +131,7 @@ export function leaveSettings(dialog, onSaved) {
 
 /** 设置页：按用途分组（录制、输出、界面、高级），每项左边是名称和说明，右边是控件；底部固定一条保存栏。
  * 保存后调 `onSaved()`（语言可能改了，调用方重新加载词条、重画） */
-export function showSettings(view, { onSaved }) {
+export function showSettings(view, { onSaved, onCleanup }) {
   // 一项设置：名称 + 一句说明 + 控件。stack = 控件放到下面占满一行（路径之类长的输入框）
   const row = (label, desc, control, stack = false) => el("div", { class: stack ? "setting stack" : "setting" },
     el("div", {}, el("div", { class: "setting-name" }, label), desc ? el("div", { class: "setting-desc" }, desc) : ""),
@@ -151,7 +166,10 @@ export function showSettings(view, { onSaved }) {
       picked();
       sync();
     } }, t("settings.folder.pick")),
-    el("button", { type: "button", onclick: () => { const dir = input.value.trim() || fallback; if (dir) reveal(dir); } }, t("settings.folder.open")),
+    el("button", { type: "button", onclick: () => {
+      const dir = input.value.trim() || fallback;
+      if (dir) reveal(dir).catch((e) => alert(e.message));
+    } }, t("settings.folder.open")),
   ];
   const out = el("input", { type: "text", value: settings.out_dir, "aria-label": t("settings.outDir") });
   // 背景音乐（2026-12-07 定）：无 / 我的音乐（用户自己的文件夹，每个视频随机挑一首），音量三档
@@ -200,18 +218,33 @@ export function showSettings(view, { onSaved }) {
   const status = el("span", { class: "muted" });
   const saveBtn = el("button", { type: "button", class: "primary" }, t("settings.save"));
   const revertBtn = el("button", { type: "button" }, t("settings.revert"));
+  const showSaveError = (err) => {
+    status.className = "error";
+    status.textContent = err?.message || String(err);
+    saveBtn.disabled = !settingsDirty();
+  };
+  formCtrl = { showSaveError };
   const sync = () => {
     const dirty = settingsDirty();
     saveBtn.disabled = revertBtn.disabled = !dirty;
-    if (dirty) status.textContent = t("settings.unsaved.hint");
-    else if (status.textContent === t("settings.unsaved.hint")) status.textContent = "";
+    if (dirty) {
+      status.className = "muted";
+      status.textContent = t("settings.unsaved.hint");
+    } else if (status.className === "error" || status.textContent === t("settings.unsaved.hint")) {
+      status.className = "muted";
+      status.textContent = "";
+    }
   };
   saveBtn.addEventListener("click", async () => {
     saveBtn.disabled = true;
-    await saveForm();
-    await onSaved();
+    try {
+      await saveForm();
+      await onSaved();
+    } catch (e) {
+      showSaveError(e);
+    }
   });
-  revertBtn.addEventListener("click", () => showSettings(view, { onSaved }));
+  revertBtn.addEventListener("click", () => showSettings(view, { onSaved, onCleanup }));
 
   const card = el("div", { class: "card settings" },
     group(t("settings.group.record"),
@@ -223,13 +256,14 @@ export function showSettings(view, { onSaved }) {
       ...musicRows),
     group(t("settings.group.ui"),
       row(t("settings.language"), "", lang)),
-    group(t("settings.group.about"), aboutRow(row),
+    group(t("settings.group.about"), aboutRow(row, onCleanup),
       // 日志文件夹（d2hr.log）：平时用不到，出问题时找，所以放在「关于」里（2026-11-19 用户定）
       row(t("settings.logs"), t("settings.logs.hint"),
         el("button", { type: "button", onclick: () => openLogs().catch((e) => alert(e.message)) }, t("settings.folder.open")))),
   );
   card.addEventListener("input", sync);
   card.addEventListener("change", sync);
+  onCleanup?.(() => clearTimeout(countTimer));
 
   // 包一层撑满窗口高度：内容不满一屏时保存栏也在窗口最底下（2026-11-16 用户要和比赛页一样贴底）
   view.replaceChildren(el("div", { class: "page-fill" },
@@ -239,5 +273,5 @@ export function showSettings(view, { onSaved }) {
   music.set(music.value);
   musicVolume.set(musicVolume.value);
   countMusic();
-  return { saved: () => { status.textContent = t("settings.saved"); } };
+  return { saved: () => { status.className = "muted"; status.textContent = t("settings.saved"); } };
 }

@@ -171,47 +171,86 @@ impl Ffmpeg {
         out: &Path,
         on_progress: &mut dyn FnMut(f64, f64) -> bool,
     ) -> Result<Option<PathBuf>> {
-        let mut cuts = Vec::new();
+        if inputs.is_empty() {
+            bail!("没有输入片段");
+        }
+        let mut cuts = Vec::with_capacity(inputs.len());
+        let mut sizes = Vec::with_capacity(inputs.len());
+        let mut has_audio = Vec::with_capacity(inputs.len());
         for (p, range) in inputs {
             // 画面和声音轨长短差几十毫秒，截得比总时长短一点，按同一个长度截，过渡的起点才算得准、声画不错位
             let end = crate::mp4_duration(p)? - 0.05;
-            let (a, b) = range.map_or((0.0, end), |(a, b)| (a as f64, (b as f64).min(end)));
-            cuts.push((a.max(0.0), (b - a).max(0.1)));
+            if !end.is_finite() || end <= 0.05 {
+                bail!("片段时长无效：{}", p.display());
+            }
+            let (a, b) = clamp_range(*range, end)?;
+            cuts.push((a, b - a));
+            sizes.push(crate::mp4_video_size(p)?);
+            has_audio.push(crate::mp4_has_audio(p).unwrap_or(true));
         }
         let total = total_length(&cuts);
         let layers = if total >= crate::intro::MIN_VIDEO { layers } else { &[] };
-        // 卡片按视频高度缩放
-        let h = match layers.first() {
-            Some(_) => crate::mp4_video_size(&inputs[0].0)?.1,
-            None => 1080,
-        };
+        let (target_w, target_h) = sizes[0];
+        let normalize_video = sizes.iter().any(|&s| s != (target_w, target_h)).then_some((target_w, target_h));
+        let h = if layers.is_empty() { 1080 } else { target_h };
         let starts = part_starts(&cuts);
         let placed: Vec<(f64, f64)> = layers.iter().map(|l| (starts[l.part.min(starts.len() - 1)], l.hide_at)).collect();
 
-        // 游戏声音拼好后有多响；量不出来（没有声音）就不调
-        let (sound, game) = game_sound(&cuts);
-        let measured = self.loudness(|c| {
-            for (p, _) in inputs {
-                c.arg("-i").arg(p);
-            }
-            c.args(["-filter_complex", &format!("{sound}[{game}]{}[m]", audio::MEASURE), "-map", "[m]"]);
-        });
+        if !on_progress(0.0, total) {
+            bail!("生成视频时停下了");
+        }
+        // 游戏声音拼好后有多响；量不出来（没有声音）就不调；响度扫描期间同样响应取消
+        let (sound, game) = game_sound_with(&cuts, &has_audio);
+        let measured = if has_audio.iter().any(|&a| a) {
+            self.loudness_cancellable(
+                |c| {
+                    for (p, _) in inputs {
+                        c.arg("-i").arg(p);
+                    }
+                    c.args(["-filter_complex", &format!("{sound}[{game}]{}[m]", audio::MEASURE), "-map", "[m]"]);
+                },
+                || on_progress(0.0, total),
+            )?
+        } else {
+            None
+        };
         // 背景音乐：从成品开头那么长的一截量响度；坏文件、没有声音的跳过，最多试 3 首
-        let track = music.and_then(|m| {
-            m.tracks.iter().take(3).find_map(|t| {
-                let i = self.loudness(|c| {
-                    c.args(["-t", &format!("{total:.3}"), "-i"]).arg(t).args(["-vn", "-af", audio::MEASURE]);
-                })?;
-                Some((t.clone(), audio::gain_to(m.level.targets().1, i)))
-            })
-        });
+        let mut track = None;
+        if let Some(m) = music {
+            for t in m.tracks.iter().take(3) {
+                if !on_progress(0.0, total) {
+                    bail!("生成视频时停下了");
+                }
+                if let Some(i) = self.loudness_cancellable(
+                    |c| {
+                        c.args(["-t", &format!("{total:.3}"), "-i"]).arg(t).args(["-vn", "-af", audio::MEASURE]);
+                    },
+                    || on_progress(0.0, total),
+                )? {
+                    track = Some((t.clone(), audio::gain_to(m.level.targets().1, i)));
+                    break;
+                }
+            }
+        }
         let game_target = match (&track, music) {
             (Some(_), Some(m)) => m.level.targets().0,
             _ => audio::TARGET_LUFS,
         };
         let game_gain = measured.map_or(0.0, |i| audio::gain_to(game_target, i));
 
-        let graph = compile_graph(&cuts, &placed, h, game_gain, track.as_ref().map(|(_, g)| *g));
+        let graph = compile_graph_full(&cuts, &has_audio, normalize_video, &placed, h, game_gain, track.as_ref().map(|(_, g)| *g));
+        // 先写同目录临时文件，成功后再原子改名到 out；取消或出错时 Drop 守卫自动删掉半成品
+        let tmp_out = temp_mp4_path(out);
+        struct RemoveOnDrop(Option<PathBuf>);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut guard = RemoveOnDrop(Some(tmp_out.clone()));
+
         let mut cmd = self.command();
         cmd.creation_flags(crate::ffmpeg::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         // 进度一行一个「键=值」写到标准输出；-nostats 免得错误输出里混进进度
@@ -231,7 +270,7 @@ impl Ffmpeg {
         cmd.args(["-filter_complex", &graph, "-map", "[v]", "-map", "[a]", "-c:v", codec.name()])
             .args(codec.quality_args())
             .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-            .arg(out)
+            .arg(&tmp_out)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -263,21 +302,80 @@ impl Ffmpeg {
         if !status.success() {
             bail!("ffmpeg 生成视频出错：{}", msg.trim());
         }
+        // Windows 上 std::fs::rename 底层为 MOVEFILE_REPLACE_EXISTING，直接原子替换目标文件
+        std::fs::rename(&tmp_out, out).with_context(|| format!("写成品失败：{}", out.display()))?;
+        guard.0 = None;
         Ok(track.map(|(t, _)| t))
     }
 
-    /// 整体响度（LUFS）：`set_up` 加上输入和量响度的滤镜（`audio::MEASURE`），只算不写文件。
-    /// 量不出来（没有声音、文件坏了）时 None
-    fn loudness(&self, set_up: impl FnOnce(&mut Command)) -> Option<f64> {
+    /// 整体响度（LUFS），支持通过 `keep_going` 及时取消：`false` 时立刻结束 ffmpeg 并返回错误
+    fn loudness_cancellable(&self, set_up: impl FnOnce(&mut Command), mut keep_going: impl FnMut() -> bool) -> Result<Option<f64>> {
         let mut cmd = self.command();
         cmd.creation_flags(crate::ffmpeg::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         // loudnorm 的测量结果按 info 级别打印
         cmd.args(["-loglevel", "info", "-nostats"]);
         set_up(&mut cmd);
-        cmd.args(["-f", "null", "-"]).stdin(Stdio::null()).stdout(Stdio::null());
-        let out = cmd.output().ok()?;
-        out.status.success().then(|| audio::parse_loudness(&String::from_utf8_lossy(&out.stderr))).flatten()
+        cmd.args(["-f", "null", "-"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else { return Ok(None) };
+        let Some(mut stderr) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        };
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let text = reader.join().unwrap_or_default();
+                    return Ok(status.success().then(|| audio::parse_loudness(&text)).flatten());
+                }
+                Ok(None) => {
+                    if !keep_going() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        bail!("生成视频时停下了");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Ok(None);
+                }
+            }
+        }
     }
+}
+
+fn clamp_range(range: Option<(f32, f32)>, end: f64) -> Result<(f64, f64)> {
+    let (a, b) = match range {
+        None => (0.0, end),
+        Some((a, b)) => {
+            if !a.is_finite() || !b.is_finite() {
+                bail!("裁剪区间无效：({a}, {b})");
+            }
+            let a = (a as f64).clamp(0.0, end);
+            let b = (b as f64).clamp(a, end);
+            (a, b)
+        }
+    };
+    if b - a < 0.05 {
+        bail!("裁剪后的片段长度不足（{a:.2}..{b:.2}）");
+    }
+    Ok((a, b))
+}
+
+fn temp_mp4_path(out: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+    out.with_file_name(format!("{stem}.tmp.{}.{n}.mp4", std::process::id()))
 }
 
 /// ffmpeg `-progress` 的一行里已经编了多少秒（`out_time_us=…`，微秒）；别的行、还没有值（N/A）时返回 None。
@@ -316,13 +414,17 @@ fn part_starts(cuts: &[(f64, f64)]) -> Vec<f64> {
 }
 
 /// 各段的游戏声音截好、交叉淡入淡出拼起来（还没调响度、没有首尾淡入淡出），返回滤镜图和拼好的标签。
-/// 生成成品和先量响度都用它，两边量的和放的是同一段声音
-fn game_sound(cuts: &[(f64, f64)]) -> (String, String) {
+/// 无音轨的片段用等长静音替代，避免 `[{i}:a]` 报错
+fn game_sound_with(cuts: &[(f64, f64)], has_audio: &[bool]) -> (String, String) {
     let x = crossfade(cuts);
     let mut g = String::new();
     for (i, (from, l)) in cuts.iter().enumerate() {
-        let to = from + l;
-        g += &format!("[{i}:a]atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];");
+        if has_audio.get(i).copied().unwrap_or(true) {
+            let to = from + l;
+            g += &format!("[{i}:a]atrim=start={from:.3}:end={to:.3},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];");
+        } else {
+            g += &format!("anullsrc=r=48000:cl=stereo,atrim=duration={l:.3},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];");
+        }
     }
     let mut a = "a0".to_string();
     for i in 1..cuts.len() {
@@ -332,19 +434,34 @@ fn game_sound(cuts: &[(f64, f64)]) -> (String, String) {
     (g, a)
 }
 
-/// `compile` 的滤镜图。`cuts`：每段从文件第几秒起、取多少秒。
-/// 第 i 次溶解从前面已拼好的长度减去一次溶解的地方开始。
-/// `layers`：叠的卡片（从成品第几秒起、从那里起第几秒淡出），图层是各段之后的输入，叠在淡入淡出之前（开头的黑场也盖住卡片）；
-/// `h` 是视频高度（卡片滑动的距离按它缩放）。
-/// `game_gain`：游戏声音放大多少 dB；`music_gain`：有背景音乐时它放大多少 dB，音乐是最后一个输入
+#[cfg(test)]
 fn compile_graph(cuts: &[(f64, f64)], layers: &[(f64, f64)], h: u32, game_gain: f64, music_gain: Option<f64>) -> String {
+    let all_audio = vec![true; cuts.len()];
+    compile_graph_full(cuts, &all_audio, None, layers, h, game_gain, music_gain)
+}
+
+/// `compile` 的滤镜图。当输入分辨率不一致时 `normalize_video` 给出统一宽高，避免 `xfade` 报错；
+/// 分辨率一致且均有音轨时与原滤镜图完全一致
+fn compile_graph_full(
+    cuts: &[(f64, f64)],
+    has_audio: &[bool],
+    normalize_video: Option<(u32, u32)>,
+    layers: &[(f64, f64)],
+    h: u32,
+    game_gain: f64,
+    music_gain: Option<f64>,
+) -> String {
     let lens: Vec<f64> = cuts.iter().map(|c| c.1).collect();
     let x = crossfade(cuts);
     let mut g = String::new();
     for (i, (from, l)) in cuts.iter().enumerate() {
         let to = from + l;
-        // 合集开头的标题卡是另外做的视频，像素宽高比统一成 1，免得溶解时对不上
-        g += &format!("[{i}:v]trim=start={from:.3}:end={to:.3},setpts=PTS-STARTPTS,settb=AVTB,format=yuv420p,setsar=1[v{i}];");
+        // 合集开头的标题卡是另外做的视频，像素宽高比统一成 1，免得溶解时对不上；多分辨率混合时缩放到统一画布并对齐 60fps
+        let norm = match normalize_video {
+            Some((w, vh)) => format!(",scale={w}:{vh}:force_original_aspect_ratio=decrease,pad={w}:{vh}:(ow-iw)/2:(oh-ih)/2,fps=60"),
+            None => String::new(),
+        };
+        g += &format!("[{i}:v]trim=start={from:.3}:end={to:.3},setpts=PTS-STARTPTS,settb=AVTB{norm},format=yuv420p,setsar=1[v{i}];");
     }
     let mut v = "v0".to_string();
     let mut total = lens[0];
@@ -362,7 +479,7 @@ fn compile_graph(cuts: &[(f64, f64)], layers: &[(f64, f64)], h: u32, game_gain: 
     let f = FADE.min(total / 4.0);
     let out_at = total - f;
     g += &format!("[{v}]fade=t=in:st=0:d={f:.3},fade=t=out:st={out_at:.3}:d={f:.3}[v];");
-    let (sound, a) = game_sound(cuts);
+    let (sound, a) = game_sound_with(cuts, has_audio);
     g += &sound;
     let music_input = cuts.len() + layers.len();
     g += &audio::tail_graph(&a, game_gain, music_gain.map(|m| (music_input, m)), total, f);
@@ -488,5 +605,18 @@ mod tests {
         // 没有片头时是第 3 个输入
         let g = compile_graph(&[(0.0, 9.95), (0.0, 7.95)], &[], 1080, 17.5, Some(-2.0));
         assert!(g.contains("[2:a]atrim=end=17.600,"), "{g}");
+    }
+
+    #[test]
+    fn clamp_range_and_heterogeneous_graph() {
+        // 负起点先钳位到 0，不会拉长裁切时长
+        let (a, b) = clamp_range(Some((-5.0, 4.0)), 10.0).unwrap();
+        assert!((a - 0.0).abs() < 1e-9 && (b - 4.0).abs() < 1e-9);
+        assert!(clamp_range(Some((10.0, 12.0)), 10.0).is_err());
+        assert!(clamp_range(Some((f32::NAN, 5.0)), 10.0).is_err());
+        // 无音轨 + 异分辨率场景：生成 anullsrc 和 scale/pad/fps
+        let g = compile_graph_full(&[(0.0, 5.0), (0.0, 5.0)], &[true, false], Some((1920, 1080)), &[], 1080, 0.0, None);
+        assert!(g.contains("anullsrc=r=48000:cl=stereo,atrim=duration=5.000"), "{g}");
+        assert!(g.contains("scale=1920:1080:force_original_aspect_ratio=decrease"), "{g}");
     }
 }

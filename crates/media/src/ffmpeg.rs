@@ -28,7 +28,9 @@ impl Ffmpeg {
                 }
             }
         }
-        let from_env = std::env::var_os("D2HR_FFMPEG").map(PathBuf::from);
+        let from_env = std::env::var_os("D2HR_FFMPEG")
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from);
         if let Some(p) = given.map(Path::to_path_buf).or(from_env) {
             let exe = if p.is_dir() { p.join("ffmpeg.exe") } else { p.clone() };
             if exe.is_file() {
@@ -76,20 +78,32 @@ impl Ffmpeg {
 
     /// 按顺序首尾相接拼成一个文件。各段编码参数必须一样
     pub fn concat(&self, inputs: &[PathBuf], out: &Path) -> Result<()> {
+        if inputs.is_empty() {
+            bail!("没有要拼接的片段");
+        }
         if inputs.len() == 1 {
             std::fs::copy(&inputs[0], out)?;
             return Ok(());
         }
-        // concat 分离器的列表文件；路径里的单引号要转义
-        let list = out.with_extension("txt");
-        let text: String = inputs
-            .iter()
-            .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\\', "/").replace('\'', r"'\''")))
-            .collect();
+        // concat 分离器的列表文件：输入路径转绝对路径，避免按列表所在目录相对解析；使用唯一临时文件名，绝不覆盖 <out>.txt
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stem = out.file_stem().and_then(|s| s.to_str()).unwrap_or("concat");
+        let list = out.with_file_name(format!("{stem}.concat.{}.{n}.txt", std::process::id()));
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let mut text = String::new();
+        for p in inputs {
+            let abs = std::path::absolute(p).with_context(|| format!("片段路径无效：{}", p.display()))?;
+            text += &format!("file '{}'\n", abs.to_string_lossy().replace('\\', "/").replace('\'', r"'\''"));
+        }
         std::fs::write(&list, text)?;
+        let _clean = Clean(list.clone());
         let (l, o) = (list.to_string_lossy(), out.to_string_lossy());
-        let result = self.run(&["-f", "concat", "-safe", "0", "-i", &l, "-c", "copy", "-movflags", "+faststart", &o]);
-        let _ = std::fs::remove_file(&list);
-        result
+        self.run(&["-f", "concat", "-safe", "0", "-i", &l, "-c", "copy", "-movflags", "+faststart", &o])
     }
 }

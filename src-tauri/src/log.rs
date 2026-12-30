@@ -1,11 +1,28 @@
 //! 应用日志接到界面上：界面写日志（播放情况、页面报错）、打开日志文件夹。写文件的部分在 `pipeline::applog`，
 //! 录制、播放、应用本身都记在同一个 `d2hr.log` 里（2026-11-19 用户定）
 
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, SyncSender};
+
 /// 界面能写的类别：播放（每次播放的开始、结束和出问题的那一秒，见 ui/js/videos.js）、界面（页面上没接住的报错）
 const UI_KINDS: [&str; 2] = ["播放", "界面"];
 
 /// 一行最多这么多字，免得一个异常对象把日志撑大
 const MAX_CHARS: usize = 2000;
+
+/// 界面日志单线程串行写入队列：既不阻塞主线程，又严格保持 playlog 连续日志顺序
+fn ui_log_sender() -> &'static SyncSender<(String, String)> {
+    static TX: OnceLock<SyncSender<(String, String)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(String, String)>(512);
+        let _ = std::thread::Builder::new().name("ui-log-writer".into()).spawn(move || {
+            for (kind, text) in rx {
+                pipeline::applog::write(&kind, &text);
+            }
+        });
+        tx
+    })
+}
 
 /// 进程一开始就调：日志写到 `%APPDATA%\dota2-highlight-recorder\logs`。这里只定下写到哪，不记东西。
 /// 原来和「启动」那一行一起放在 `setup` 里，而窗口比 `setup` 先建好：页面头几个命令已经在跑了日志还没准备好，
@@ -70,14 +87,14 @@ pub fn write_log(kind: String, text: String) -> Result<(), String> {
         return Err(format!("界面不能写这类日志：{kind}"));
     }
     let text: String = text.chars().take(MAX_CHARS).collect();
-    pipeline::applog::write(&kind, &text);
+    let _ = ui_log_sender().try_send((kind, text));
     Ok(())
 }
 
 /// 在资源管理器里打开日志文件夹（还没有就先建好）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_logs() -> Result<(), String> {
     let dir = crate::settings::logs_dir().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer").arg(&dir).spawn().map(drop).map_err(|e| e.to_string())
+    crate::pathutil::shell_open(&dir)
 }

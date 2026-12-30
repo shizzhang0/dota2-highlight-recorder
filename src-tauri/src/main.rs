@@ -8,6 +8,7 @@ mod compilation;
 mod history;
 mod log;
 mod matches;
+mod pathutil;
 mod record;
 mod settings;
 mod uierr;
@@ -90,15 +91,31 @@ fn main() {
             {
                 log::app(&format!("主窗口缩放变成 {scale_factor}"));
             }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == "main"
-            {
-                if record::is_recording() {
-                    api.prevent_close();
-                    record::stop_recording(window.app_handle().clone());
-                } else {
-                    log::app("退出");
-                    window.app_handle().exit(0);
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    "overlay" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    "prompt" => {
+                        // Alt+F4 关闭置顶确认窗时只隐藏并按「否」应答，避免永久销毁窗口导致后续确认无窗可用
+                        api.prevent_close();
+                        record::cancel_pending_confirm(window.app_handle());
+                    }
+                    "main" => {
+                        if record::is_recording() {
+                            api.prevent_close();
+                            record::stop_recording(window.app_handle().clone());
+                        } else if record::is_updating_download() {
+                            // 安装包下载中途阻止误关；进入 NSIS 安装交接阶段（ACT_UPDATING_INSTALL）时放行关闭
+                            api.prevent_close();
+                        } else {
+                            matches::cancel_all_downloads_and_cleanup();
+                            log::app("退出");
+                            window.app_handle().exit(0);
+                        }
+                    }
+                    _ => {}
                 }
             }
         })

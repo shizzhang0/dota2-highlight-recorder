@@ -8,11 +8,11 @@
 //!
 //! 重新加载录像（playdemo）会把镜头重置成自由视角、把面板收起，所以每次加载后都要重新设。
 
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+
+use crate::gsi::Receiver;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +34,7 @@ impl Team {
 
 /// 按追踪热键（读自用户的热键设置）追踪玩家 `player`（0–9），用 GSI 确认。按键用 PostMessage，不需要前台
 /// 第一次按键偶尔不生效（2026-10-26：游戏已开着、刚重新加载录像时连续两次复现，第二次按就好了），所以最多按 3 次
-pub fn focus(player: usize, gsi: &Receiver<Value>) -> Result<()> {
+pub fn focus(player: usize, gsi: &Receiver) -> Result<()> {
     let window = crate::window::dota_window()?;
     let key = crate::keys::focus_player(player)?;
     let mut seen = None;

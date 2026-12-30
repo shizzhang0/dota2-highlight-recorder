@@ -33,14 +33,22 @@ pub fn signed_in() -> bool {
     pid != 0 && user != 0 && process_alive(pid)
 }
 
-/// 这个进程还在不在
+/// 这个进程还在不在，且程序名确实是 `\steam.exe`（防 Steam 崩溃后 PID 被其他进程复用）
 fn process_alive(pid: u32) -> bool {
     use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
         let mut code = 0u32;
-        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let mut alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        if alive {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            alive = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok()
+                && String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase().ends_with(r"\steam.exe");
+        }
         let _ = CloseHandle(h);
         alive
     }
@@ -48,8 +56,20 @@ fn process_alive(pid: u32) -> bool {
 
 /// 打开 Steam（已经开着的话只是把窗口提到前面）。不等它登录，调用方自己等 [`signed_in`]
 pub fn start() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
     let exe = steam_dir()?.join("steam.exe");
-    std::process::Command::new(&exe).spawn().with_context(|| format!("打不开 {}", exe.display()))?;
+    crate::launch::dont_inherit_std_handles();
+    std::process::Command::new(&exe)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("打不开 {}", exe.display()))?;
     Ok(())
 }
 
@@ -110,14 +130,52 @@ pub fn dota_user_dir(account: u32) -> Result<PathBuf> {
     Ok(steam_dir()?.join("userdata").join(account.to_string()).join("570"))
 }
 
+/// 从一行 VDF 文本里解析出最多两个带引号的字符串（支持 `\"`、`\\` 转义）
+fn parse_vdf_line(line: &str) -> (Option<String>, Option<String>) {
+    let mut out = Vec::with_capacity(2);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        if c != '"' {
+            continue;
+        }
+        let mut s = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => s.push('"'),
+                    Some('\\') => s.push('\\'),
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some(other) => {
+                        s.push('\\');
+                        s.push(other);
+                    }
+                    None => break,
+                }
+            } else if ch == '"' {
+                break;
+            } else {
+                s.push(ch);
+            }
+        }
+        out.push(s);
+        if out.len() == 2 {
+            break;
+        }
+    }
+    let mut it = out.into_iter();
+    (it.next(), it.next())
+}
+
 /// Valve 的 KeyValues 文本里取 `"键"  "值"` 这种一行两个引号串的扁平项，同名键取第一个
 pub fn kv(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
-        let mut it = line.split('"');
-        // 一行 `\t\t"key"\t\t"value"` 按引号切开是 ["\t\t", key, "\t\t", value, ""]
-        let (_, k, _, v) = (it.next(), it.next(), it.next(), it.next());
-        if k == Some(key) {
-            return v.map(str::to_string);
+        let (k, v) = parse_vdf_line(line);
+        if k.as_deref() == Some(key) {
+            return v;
         }
     }
     None
@@ -140,28 +198,63 @@ pub(crate) fn kv_path(text: &str, path: &[&str]) -> Option<String> {
             stack.pop();
             continue;
         }
-        let mut it = t.split('"');
-        let (_, k, _, v) = (it.next(), it.next(), it.next(), it.next());
+        let (k, v) = parse_vdf_line(t);
         let Some(k) = k else { continue };
         match v {
             Some(v) if k == *want && stack.len() >= parents.len() => {
                 // 上层块名的末尾必须正好是 parents
                 if stack[stack.len() - parents.len()..].iter().map(String::as_str).eq(parents.iter().copied()) {
-                    return Some(v.to_string());
+                    return Some(v);
                 }
             }
             Some(_) => {}
-            None => last = Some(k.to_string()),
+            None => last = Some(k),
         }
     }
     None
+}
+
+/// 引号感知的启动选项分词器（支持 `+exec "my cfg.cfg"` 等带空格参数）
+fn split_launch_options(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            '\\' if in_quotes && chars.peek() == Some(&'"') => {
+                chars.next();
+                cur.push('"');
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
 }
 
 /// 用户在 Steam 里给 Dota 设的启动选项（`userdata\<id>\config\localconfig.vdf`），没设返回空
 pub fn launch_options(account: u32) -> Result<Vec<String>> {
     let path = steam_dir()?.join("userdata").join(account.to_string()).join(r"config\localconfig.vdf");
     let text = fs::read_to_string(&path).with_context(|| format!("读不到 {}", path.display()))?;
-    Ok(kv_path(&text, &["apps", "570", "LaunchOptions"]).map(|s| s.split_whitespace().map(str::to_owned).collect()).unwrap_or_default())
+    Ok(kv_path(&text, &["apps", "570", "LaunchOptions"]).map(|s| split_launch_options(&s)).unwrap_or_default())
 }
 
 /// 游戏的显示设置（`local\cfg\video.txt`，只在本机）。读不到的项为 None
@@ -210,4 +303,28 @@ pub fn video(account: u32) -> Result<Video> {
         fullscreen: flag("setting.fullscreen"),
         borderless: flag("setting.nowindowborder"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_path_handles_escaped_quotes_and_launch_options_quotes() {
+        let vdf = r#"
+"UserLocalConfigStore"
+{
+    "apps"
+    {
+        "570"
+        {
+            "LaunchOptions"		"-perfectworld +exec \"my cfg.cfg\" -novid"
+        }
+    }
+}
+"#;
+        let opts = kv_path(vdf, &["apps", "570", "LaunchOptions"]).unwrap();
+        assert_eq!(opts, r#"-perfectworld +exec "my cfg.cfg" -novid"#);
+        assert_eq!(split_launch_options(&opts), vec!["-perfectworld", "+exec", "my cfg.cfg", "-novid"]);
+    }
 }

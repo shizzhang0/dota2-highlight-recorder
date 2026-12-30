@@ -60,7 +60,7 @@ export async function showMade(view, path, nav) {
         el("h1", {}, el("span", { class: "n", title: c.name }, c.name), el("span", { class: "made-tag" }, t("videos.cmpTag"))),
         el("div", { class: "muted" }, t("made.summary", { date: date(c.time).split(" ")[0], matches: c.matches.length, n: c.clips })),
         el("div", { class: "made-acts" },
-          c.exists ? el("button", { type: "button", onclick: () => api.reveal(c.path) }, t("videos.reveal")) : null,
+          c.exists ? el("button", { type: "button", onclick: () => api.reveal(c.path).catch((e) => alert(e.message)) }, t("videos.reveal")) : null,
           el("button", { type: "button", onclick: () => removeCompilation(c, nav) }, t("videos.delete.ok"))))),
     el("div", { class: "card" },
       el("div", { class: "clips-head" }, el("h2", {}, t("made.matches")),

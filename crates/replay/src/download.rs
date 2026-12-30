@@ -20,6 +20,12 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const OPENDOTA: &str = "https://api.opendota.com/api";
+/// 压缩包最大 512 MiB，解压后最大 2 GiB（防明文 HTTP 链路上的解压炸弹写满磁盘）
+const MAX_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Valve / 完美世界官方录像 CDN 域名白名单
+const ALLOWED_REPLAY_DOMAINS: [&str; 5] = ["valve.net", "wmsj.cn", "dota2.com.cn", "pwrd.com", "steamcontent.com"];
+const MAX_REDIRECTS: usize = 3;
 
 /// 确定下不到的原因（不是网络之类的临时问题），界面按种类给出提示
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,15 +90,19 @@ fn not_found(e: &ureq::Error) -> bool {
     matches!(e, ureq::Error::StatusCode(404 | 410))
 }
 
-/// 网络问题（连接被断、TLS 握手失败、超时）重试 2 次，每次隔 2 秒；服务器给了明确状态码（404 等）的不重试。
+/// 网络问题（连接被断、TLS 握手失败、超时）以及瞬时 429/5xx 重试 2 次（指数退避）；404/410 等明确客户端错误不重试。
 /// 2026-11-10 实测连 OpenDota 偶尔握手时被断（`native-tls: unexpected EOF during handshake`），马上再试就好了
 fn with_retry<T>(cancel: Option<&AtomicBool>, mut call: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
-    let mut tries = 0;
+    let mut tries = 0u32;
     loop {
         match call() {
-            Err(e) if !matches!(e, ureq::Error::StatusCode(_)) && tries < 2 => {
+            Err(e)
+                if (!matches!(e, ureq::Error::StatusCode(_)) || matches!(e, ureq::Error::StatusCode(429 | 500..=599)))
+                    && tries < 2 =>
+            {
                 tries += 1;
-                for _ in 0..8 {
+                let steps = 8 * tries;
+                for _ in 0..steps {
                     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                         return Err(e);
                     }
@@ -119,10 +129,12 @@ fn api_agent() -> Agent {
         .into()
 }
 
-/// 下大录像用：不设总时长硬上限（慢网速下 100MB 录像可能超过 5 分钟），改为连接与收包超时
+/// 下大录像用：不设总时长硬上限（慢网速下 100MB 录像可能超过 5 分钟），改为连接与收包超时。
+/// 关闭自动重定向，由调用方对每个跳转目标重新做域名白名单校验，防止通过 302 绕过 SSRF 防护
 fn stream_agent() -> Agent {
     Agent::config_builder()
         .tls_config(tls_config())
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(60)))
@@ -130,8 +142,45 @@ fn stream_agent() -> Agent {
         .into()
 }
 
-fn opendota_match(match_id: u64, cancel: Option<&AtomicBool>) -> Result<serde_json::Value> {
-    let agent = api_agent();
+/// 校验录像地址：只允许 http/https、禁止 `@` userinfo 与 IP 字面量、域名必须命中官方录像 CDN 白名单
+pub(crate) fn validate_replay_url(url: &str) -> Result<()> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .context("录像地址协议不受支持")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        bail!("录像地址格式无效");
+    }
+    if authority.starts_with('[') {
+        bail!("录像地址不允许使用 IP 地址");
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if port.parse::<u16>().is_ok() => h,
+        Some(_) => bail!("录像地址端口无效"),
+        None => authority,
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        bail!("录像地址域名无效");
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        bail!("录像地址不允许使用 IP 地址");
+    }
+    let allowed = ALLOWED_REPLAY_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")));
+    if !allowed {
+        bail!("不受信任的录像下载地址：{host}");
+    }
+    Ok(())
+}
+
+fn opendota_match_with(agent: &Agent, match_id: u64, cancel: Option<&AtomicBool>) -> Result<serde_json::Value> {
     let mut resp = match with_retry(cancel, || agent.get(format!("{OPENDOTA}/matches/{match_id}")).call()) {
         Err(e) if not_found(&e) => return Err(Unavailable::NoMatch.into()),
         Err(e) => {
@@ -145,13 +194,17 @@ fn opendota_match(match_id: u64, cancel: Option<&AtomicBool>) -> Result<serde_js
     resp.body_mut().read_json().context("OpenDota 返回的不是 JSON")
 }
 
-/// OpenDota 已知的录像地址；还没取到 salt 时为 None
-pub fn replay_url(match_id: u64) -> Result<Option<String>> {
-    replay_url_with(match_id, None)
+fn opendota_match(match_id: u64, cancel: Option<&AtomicBool>) -> Result<serde_json::Value> {
+    opendota_match_with(&api_agent(), match_id, cancel)
 }
 
-fn replay_url_with(match_id: u64, cancel: Option<&AtomicBool>) -> Result<Option<String>> {
-    let v = opendota_match(match_id, cancel)?;
+/// OpenDota 已知的录像地址；还没取到 salt 时为 None
+pub fn replay_url(match_id: u64) -> Result<Option<String>> {
+    replay_url_with(&api_agent(), match_id, None)
+}
+
+fn replay_url_with(agent: &Agent, match_id: u64, cancel: Option<&AtomicBool>) -> Result<Option<String>> {
+    let v = opendota_match_with(agent, match_id, cancel)?;
     Ok(v["replay_url"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
 }
 
@@ -186,11 +239,11 @@ pub fn download_match(match_id: u64, dest: &Path, progress: &mut dyn FnMut(Progr
 /// 请 OpenDota 去取这场比赛的录像信息，然后等它给出地址（每 10 秒问一次，免得请求太多；每秒报一次等了多久）
 pub fn request_replay_url(match_id: u64, wait: Duration, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<String> {
     progress(Progress::FindingUrl);
-    if let Some(url) = replay_url_with(match_id, Some(cancel))? {
+    let agent = api_agent();
+    if let Some(url) = replay_url_with(&agent, match_id, Some(cancel))? {
         return Ok(url);
     }
     check(cancel)?;
-    let agent = api_agent();
     if let Err(e) = with_retry(Some(cancel), || agent.post(format!("{OPENDOTA}/request/{match_id}")).send_empty()) {
         check(cancel)?;
         return Err(e).context("请求 OpenDota 解析失败");
@@ -205,7 +258,7 @@ pub fn request_replay_url(match_id: u64, wait: Duration, progress: &mut dyn FnMu
         }
         if asked.elapsed() >= Duration::from_secs(10) {
             asked = Instant::now();
-            if let Some(url) = replay_url_with(match_id, Some(cancel))? {
+            if let Some(url) = replay_url_with(&agent, match_id, Some(cancel))? {
                 return Ok(url);
             }
         }
@@ -269,21 +322,54 @@ fn detect_format(head: &[u8]) -> Option<Format> {
     }
 }
 
+fn copy_bounded(src: &mut impl Read, out: &mut impl Write, limit: u64) -> Result<u64> {
+    let mut limited = src.take(limit + 1);
+    let n = std::io::copy(&mut limited, out).context("下载或解压失败")?;
+    if n > limit {
+        bail!("录像解压后体积超过上限（{} MiB）", limit / (1024 * 1024));
+    }
+    Ok(n)
+}
+
 /// 下载并解压到 dest（.dem），边下边解压。服务器上的文件虽然叫 .dem.bz2，实际可能是 zstd 压缩，按文件头识别
 pub fn download(url: &str, dest: &Path, progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<()> {
     check(cancel)?;
     let agent = stream_agent();
-    let mut resp = match with_retry(Some(cancel), || agent.get(url).call()) {
-        Err(e) if not_found(&e) => return Err(Unavailable::Expired.into()),
-        Err(e) => {
-            check(cancel)?;
-            return Err(e).with_context(|| format!("下载失败 {url}"));
+    let mut current_url = url.to_owned();
+    let mut resp = {
+        let mut hops = 0;
+        loop {
+            validate_replay_url(&current_url)?;
+            let r = match with_retry(Some(cancel), || agent.get(&current_url).call()) {
+                Err(e) if not_found(&e) => return Err(Unavailable::Expired.into()),
+                Err(e) => {
+                    check(cancel)?;
+                    return Err(e).with_context(|| format!("下载失败 {current_url}"));
+                }
+                Ok(r) => r,
+            };
+            if r.status().is_redirection() {
+                if hops >= MAX_REDIRECTS {
+                    bail!("录像地址重定向次数过多");
+                }
+                let loc = r
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .context("录像重定向缺少 Location")?;
+                current_url = loc.to_owned();
+                hops += 1;
+                continue;
+            }
+            break r;
         }
-        Ok(r) => r,
     };
     let total = resp.body().content_length();
+    if total.is_some_and(|n| n > MAX_COMPRESSED_BYTES) {
+        bail!("录像压缩包体积超过上限（{} MiB）", MAX_COMPRESSED_BYTES / (1024 * 1024));
+    }
     progress(Progress::Downloading { done: 0, total });
-    let body = resp.body_mut().with_config().limit(u64::MAX).reader();
+    let body = resp.body_mut().with_config().limit(MAX_COMPRESSED_BYTES).reader();
     let counting = Counting { inner: body, done: 0, total, reported: Instant::now(), progress: &mut *progress, cancel };
     let mut src = BufReader::with_capacity(1 << 16, counting);
     let head = match read_head(&mut src) {
@@ -300,19 +386,21 @@ pub fn download(url: &str, dest: &Path, progress: &mut dyn FnMut(Progress), canc
     let mut out = BufWriter::new(File::create(dest).with_context(|| format!("无法写入 {}", dest.display()))?);
     let copied = match fmt {
         Format::Zstd => match ruzstd::decoding::StreamingDecoder::new(&mut full) {
-            Ok(mut d) => std::io::copy(&mut d, &mut out).context("下载或解压失败"),
+            Ok(mut d) => copy_bounded(&mut d, &mut out, MAX_DECOMPRESSED_BYTES),
             Err(e) => {
                 check(cancel)?;
                 Err(e).context("zstd 解压失败")
             }
         },
-        Format::Bzip2 => std::io::copy(&mut bzip2::read::BzDecoder::new(&mut full), &mut out).context("下载或解压失败"),
-        Format::Raw => std::io::copy(&mut full, &mut out).context("下载或解压失败"),
+        Format::Bzip2 => copy_bounded(&mut bzip2::read::BzDecoder::new(&mut full), &mut out, MAX_DECOMPRESSED_BYTES),
+        Format::Raw => copy_bounded(&mut full, &mut out, MAX_DECOMPRESSED_BYTES),
     };
-    if copied.is_err() {
+    if let Err(e) = copied {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
         check(cancel)?;
+        return Err(e);
     }
-    copied?;
     drop(full);
     progress(Progress::Saving);
     out.flush()?;
@@ -344,5 +432,30 @@ mod tests {
         let mut all = Vec::new();
         Cursor::new(head).chain(r).read_to_end(&mut all).unwrap();
         assert_eq!(all, payload);
+    }
+
+    #[test]
+    fn replay_url_allowlist_checks_domains_and_blocks_ssrf() {
+        assert!(validate_replay_url("http://replay185.valve.net/570/123_456.dem.bz2").is_ok());
+        assert!(validate_replay_url("http://replay224.wmsj.cn/570/123_456.dem.bz2").is_ok());
+        assert!(validate_replay_url("https://replay1.dota2.com.cn/570/123.dem.bz2").is_ok());
+        assert!(validate_replay_url("http://replay1.pwrd.com/570/123.dem.bz2").is_ok());
+        // 拒绝非白名单、前缀欺骗、userinfo、非法域名字符、越界端口与 IP 字面量
+        assert!(validate_replay_url("http://evil-valve.net/570/1.dem").is_err());
+        assert!(validate_replay_url("http://valve.net@127.0.0.1/570/1.dem").is_err());
+        assert!(validate_replay_url(r"http://127.0.0.1\.valve.net/570/1.dem").is_err());
+        assert!(validate_replay_url("http://replay1.valve.net:99999/570/1.dem").is_err());
+        assert!(validate_replay_url("http://127.0.0.1/570/1.dem").is_err());
+        assert!(validate_replay_url("http://[::1]/570/1.dem").is_err());
+        assert!(validate_replay_url("file:///C:/Windows/win.ini").is_err());
+    }
+
+    #[test]
+    fn copy_bounded_stops_oversized_stream() {
+        let data = vec![b'a'; 100];
+        let mut out = Vec::new();
+        assert_eq!(copy_bounded(&mut Cursor::new(&data), &mut out, 100).unwrap(), 100);
+        let mut out2 = Vec::new();
+        assert!(copy_bounded(&mut Cursor::new(&data), &mut out2, 99).is_err());
     }
 }

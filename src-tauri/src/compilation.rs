@@ -24,10 +24,11 @@ pub const MAX_SECS: f32 = 300.0;
 /// 合集里每多一场比赛，预计多花的秒数（加载录像、跳转、设镜头）
 const MATCH_OVERHEAD: f32 = 30.0;
 
-/// 读改写草稿时加锁
-static LOCK: Mutex<()> = Mutex::new(());
-/// 正在录合集：这时不让改草稿（录好的片段要写回去）
-pub static RECORDING: AtomicBool = AtomicBool::new(false);
+/// 草稿（compilation.json）与成品列表（compilations.json）分别加锁，互不阻塞
+static DRAFT_LOCK: Mutex<()> = Mutex::new(());
+static MADE_LOCK: Mutex<()> = Mutex::new(());
+/// 正在录合集：这时不让改草稿（录好的片段要写回去）；切换均在 DRAFT_LOCK 内完成
+static RECORDING: AtomicBool = AtomicBool::new(false);
 
 /// 待录片段
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -83,11 +84,11 @@ pub struct Piece {
 
 impl Piece {
     pub fn start(&self) -> f32 {
-        self.spans[0].0
+        self.spans.first().map_or(0.0, |s| s.0)
     }
 
     pub fn end(&self) -> f32 {
-        self.spans[self.spans.len() - 1].1
+        self.spans.last().map_or(0.0, |s| s.1)
     }
 
     pub fn duration(&self) -> f32 {
@@ -147,8 +148,44 @@ fn read_json_strict<T: Default + for<'de> Deserialize<'de>>(name: &str) -> Resul
     }
 }
 
+fn sanitize_draft(mut d: Draft) -> Draft {
+    for g in &mut d.groups {
+        let before = g.clips.len();
+        g.clips.retain(|c| !c.spans.is_empty());
+        if g.clips.len() < before {
+            pipeline::applog::write("应用", &format!("合集草稿跳过 {} 条空时间段片段", before - g.clips.len()));
+        }
+    }
+    d.groups.retain(|g| !g.clips.is_empty());
+    d
+}
+
+fn sanitize_made(mut all: Vec<Made>) -> Vec<Made> {
+    for m in &mut all {
+        for g in &mut m.matches {
+            g.clips.retain(|c| !c.spans.is_empty());
+        }
+    }
+    all
+}
+
 pub fn load() -> Draft {
-    read_json_strict("compilation.json").unwrap_or_default()
+    let _g = DRAFT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_json_strict("compilation.json").map(sanitize_draft).unwrap_or_default()
+}
+
+/// 原子进入合集录制状态并严格读取草稿：与 `edit()` 共享 `DRAFT_LOCK`，消除并发修改/读盘竞态
+pub fn begin_recording() -> Result<Draft, String> {
+    let _g = DRAFT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = read_json_strict("compilation.json").map(sanitize_draft)?;
+    RECORDING.store(true, Ordering::SeqCst);
+    Ok(d)
+}
+
+/// 退出合集录制状态（由 `RunGuard` 统一负责释放）
+pub fn end_recording() {
+    let _g = DRAFT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    RECORDING.store(false, Ordering::SeqCst);
 }
 
 fn write_json(name: &str, value: &impl Serialize) -> Result<(), String> {
@@ -168,23 +205,26 @@ pub fn parts_dir(out_dir: &Path) -> PathBuf {
     out_dir.join("tmp").join("compilation")
 }
 
-/// 改草稿：加锁、读出来、改、写回，返回给界面的样子。录合集时不让改
+/// 改草稿：加锁、读出来、改、写回；释放锁后再组装视图（避免嵌套锁序和锁内磁盘扫描）。录合集时不让改
 fn edit(f: impl FnOnce(&mut Draft) -> Result<(), String>) -> Result<DraftView, String> {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if RECORDING.load(Ordering::SeqCst) {
-        return Err(crate::uierr::key("err.compilationBusy"));
-    }
-    let mut d: Draft = read_json_strict("compilation.json")?;
-    f(&mut d)?;
-    d.groups.retain(|g| !g.clips.is_empty());
-    write_json("compilation.json", &d)?;
+    let d = {
+        let _g = DRAFT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if RECORDING.load(Ordering::SeqCst) {
+            return Err(crate::uierr::key("err.compilationBusy"));
+        }
+        let mut d: Draft = read_json_strict("compilation.json").map(sanitize_draft)?;
+        f(&mut d)?;
+        d.groups.retain(|g| !g.clips.is_empty());
+        write_json("compilation.json", &d)?;
+        d
+    };
     Ok(view(&d))
 }
 
 /// 录合集的线程写回录好的片段：`done` 是（比赛, 玩家, 片段开始时间, 文件）
 pub fn set_files(done: &[(u64, usize, f32, PathBuf)]) {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut d: Draft = match read_json_strict("compilation.json") {
+    let _g = DRAFT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d: Draft = match read_json_strict("compilation.json").map(sanitize_draft) {
         Ok(d) => d,
         Err(e) => {
             pipeline::applog::write("录制", &format!("读合集草稿失败，跳过写回避免覆盖：{e}"));
@@ -201,10 +241,16 @@ pub fn set_files(done: &[(u64, usize, f32, PathBuf)]) {
     }
 }
 
-/// 合集做好了：删掉录好的片段文件，清空草稿（名字也回到默认）
+/// 合集做好了：删掉录好的片段文件，清空草稿（名字也回到默认）。读盘出错时不误覆盖草稿
 pub fn finished() {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let d = load();
+    let _g = DRAFT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d: Draft = match read_json_strict("compilation.json").map(sanitize_draft) {
+        Ok(d) => d,
+        Err(e) => {
+            pipeline::applog::write("录制", &format!("读合集草稿失败，跳过清理避免丢失临时文件：{e}"));
+            return;
+        }
+    };
     for f in d.groups.iter().flat_map(|g| &g.clips).filter_map(|p| p.file.as_ref()) {
         let _ = std::fs::remove_file(f);
     }
@@ -282,7 +328,7 @@ impl From<&Piece> for PieceView {
 }
 
 fn view(d: &Draft) -> DraftView {
-    let p = crate::settings::get_settings().params();
+    let p = crate::settings::current().params();
     let replays = game::launch::replays_dir().ok();
     let mut todo_matches = 0;
     let mut est = 0.0;
@@ -324,8 +370,8 @@ fn view(d: &Draft) -> DraftView {
 /// 合集页、比赛页（标「在合集里」）、右上角的「待录合集」用
 #[tauri::command(async)]
 pub fn compilation_draft() -> DraftView {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    view(&load())
+    let d = load();
+    view(&d)
 }
 
 /// 比赛页「自定义」的「加入合集」：`clips` 是计划里的序号，`rules` 是比赛页上正在用的规则（和 `matches::plan` 一样）。
@@ -336,62 +382,66 @@ pub async fn compilation_add(match_id: u64, player: usize, rules: Rules, clips: 
     if player >= r.players.len() {
         return Err(crate::uierr::with("err.noPlayer", serde_json::json!({ "n": player })));
     }
-    let mut p = rules.params();
-    p.speed = crate::settings::get_settings().params().speed;
-    let plan = clips::plan(&r, player, &p);
-    let hero = |i: usize| r.players[i].hero.trim_start_matches("npc_dota_hero_").to_owned();
-    let pieces: Vec<Piece> = clips
-        .iter()
-        .map(|&i| {
-            let c = plan.get(i.wrapping_sub(1)).ok_or_else(|| crate::uierr::with("err.noClip", serde_json::json!({ "n": i })))?;
-            Ok(Piece {
-                spans: c.spans.iter().map(|s| (s.start, s.end)).collect(),
-                kind: c.kind.key().into(),
-                victims: if c.kind == clips::Kind::Kill { &c.kills } else { &c.assists }.iter().map(|&k| hero(r.kills[k].victim)).collect(),
-                multi_kill: c.multi_kill,
-                low_hp: c.low_hp,
-                teamwork: c.teamwork,
-                aegis_steal: c.aegis_steal,
-                file: None,
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut p = rules.params();
+        p.speed = crate::settings::current().params().speed;
+        let plan = clips::plan(&r, player, &p);
+        let hero = |i: usize| r.players[i].hero.trim_start_matches("npc_dota_hero_").to_owned();
+        let pieces: Vec<Piece> = clips
+            .iter()
+            .map(|&i| {
+                let c = plan.get(i.wrapping_sub(1)).ok_or_else(|| crate::uierr::with("err.noClip", serde_json::json!({ "n": i })))?;
+                Ok(Piece {
+                    spans: c.spans.iter().map(|s| (s.start, s.end)).collect(),
+                    kind: c.kind.key().into(),
+                    victims: if c.kind == clips::Kind::Kill { &c.kills } else { &c.assists }.iter().map(|&k| hero(r.kills[k].victim)).collect(),
+                    multi_kill: c.multi_kill,
+                    low_hp: c.low_hp,
+                    teamwork: c.teamwork,
+                    aegis_steal: c.aegis_steal,
+                    file: None,
+                })
             })
+            .collect::<Result<_, String>>()?;
+        let start_time = game::launch::replays_dir()
+            .ok()
+            .and_then(|d| replay::peek(d.join(format!("{match_id}.dem"))).ok())
+            .and_then(|s| (s.end_time > 0).then(|| (s.end_time as u64).saturating_sub(s.playback_time as u64)));
+        let lobby_type = crate::matches::lobby_type(match_id).or(r.lobby_type);
+        edit(|d| {
+            let at = match d.groups.iter().position(|g| g.is(match_id, player)) {
+                Some(i) => i,
+                None => {
+                    d.groups.push(Group {
+                        match_id,
+                        player,
+                        hero: hero(player),
+                        player_name: r.players[player].name.clone(),
+                        game_mode: Some(r.game_mode),
+                        lobby_type,
+                        league: r.league.clone(),
+                        start_time,
+                        clips: Vec::new(),
+                    });
+                    d.groups.len() - 1
+                }
+            };
+            let g = &mut d.groups[at];
+            for piece in pieces {
+                if !g.clips.iter().any(|c| c.same(piece.start())) {
+                    g.clips.push(piece);
+                }
+            }
+            g.clips.sort_by(|a, b| a.start().total_cmp(&b.start()));
+            Ok(())
         })
-        .collect::<Result<_, String>>()?;
-    let start_time = game::launch::replays_dir()
-        .ok()
-        .and_then(|d| replay::peek(d.join(format!("{match_id}.dem"))).ok())
-        .and_then(|s| (s.end_time > 0).then(|| (s.end_time as u64).saturating_sub(s.playback_time as u64)));
-    let lobby_type = crate::matches::lobby_type(match_id).or(r.lobby_type);
-    edit(|d| {
-        let at = match d.groups.iter().position(|g| g.is(match_id, player)) {
-            Some(i) => i,
-            None => {
-                d.groups.push(Group {
-                    match_id,
-                    player,
-                    hero: hero(player),
-                    player_name: r.players[player].name.clone(),
-                    game_mode: Some(r.game_mode),
-                    lobby_type,
-                    league: r.league.clone(),
-                    start_time,
-                    clips: Vec::new(),
-                });
-                d.groups.len() - 1
-            }
-        };
-        let g = &mut d.groups[at];
-        for piece in pieces {
-            if !g.clips.iter().any(|c| c.same(piece.start())) {
-                g.clips.push(piece);
-            }
-        }
-        g.clips.sort_by(|a, b| a.start().total_cmp(&b.start()));
-        Ok(())
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 移出合集：`start` 是片段的开始时间；None = 这场整场移出。录好的文件一起删掉
-#[tauri::command]
+#[tauri::command(async)]
 pub fn compilation_remove(match_id: u64, player: usize, start: Option<f32>) -> Result<DraftView, String> {
     edit(|d| {
         for g in d.groups.iter_mut().filter(|g| g.is(match_id, player)) {
@@ -404,7 +454,7 @@ pub fn compilation_remove(match_id: u64, player: usize, start: Option<f32>) -> R
 }
 
 /// 这场往前（`by` < 0）或往后挪
-#[tauri::command]
+#[tauri::command(async)]
 pub fn compilation_move(match_id: u64, player: usize, by: i32) -> Result<DraftView, String> {
     edit(|d| {
         if let Some(i) = d.groups.iter().position(|g| g.is(match_id, player)) {
@@ -417,7 +467,7 @@ pub fn compilation_move(match_id: u64, player: usize, by: i32) -> Result<DraftVi
 }
 
 /// 清空待录片段（录好的文件一起删掉）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn compilation_clear() -> Result<DraftView, String> {
     edit(|d| {
         drop_files(d.groups.iter().flat_map(|g| &g.clips));
@@ -427,7 +477,7 @@ pub fn compilation_clear() -> Result<DraftView, String> {
 }
 
 /// 改合集名
-#[tauri::command]
+#[tauri::command(async)]
 pub fn compilation_rename(name: String) -> Result<DraftView, String> {
     edit(|d| {
         d.name = name.trim().chars().take(40).collect();
@@ -447,7 +497,12 @@ pub fn default_name(lang: clips::Lang) -> &'static str {
 pub fn file_name(out_dir: &Path, name: &str, lang: clips::Lang) -> String {
     // SAFETY: GetLocalTime 只往返回值里写当前时间，没有前置条件
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let safe: String = name.trim().chars().map(|c| if c.is_whitespace() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let safe: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_whitespace() || c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+        .collect();
+    let safe = if safe.trim_matches('_').is_empty() { default_name(lang) } else { safe.as_str() };
     let label = match lang {
         clips::Lang::Zh => "合集",
         clips::Lang::En => "Compilation",
@@ -504,13 +559,19 @@ impl MadeMatch {
 }
 
 fn load_made() -> Vec<Made> {
-    read_json_strict("compilations.json").unwrap_or_default()
+    read_json_strict("compilations.json").map(sanitize_made).unwrap_or_default()
+}
+
+/// 已做好的合集文件路径（供 `pathutil::is_tracked_video` 校验）
+pub fn tracked_files() -> Vec<PathBuf> {
+    let _g = MADE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_made().into_iter().map(|m| m.file).collect()
 }
 
 /// 记下做好的合集
 pub fn add_made(m: Made) -> Result<(), String> {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all: Vec<Made> = read_json_strict("compilations.json")?;
+    let _g = MADE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<Made> = read_json_strict("compilations.json").map(sanitize_made)?;
     all.push(m);
     write_json("compilations.json", &all)
 }
@@ -547,7 +608,7 @@ struct MadeMatchView {
 #[tauri::command(async)]
 pub fn compilations() -> Vec<MadeView> {
     let all = {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = MADE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         load_made()
     };
     let replays = game::launch::replays_dir().ok();
@@ -584,15 +645,28 @@ pub fn compilations() -> Vec<MadeView> {
     out
 }
 
-/// 删一个合集（卡片上的垃圾桶）：文件移到回收站，记录里去掉它
+/// 删一个合集（卡片上的垃圾桶）：先确认在 compilations.json 中登记，释放锁后再移到回收站，最后写回
 #[tauri::command(async)]
 pub fn delete_compilation(path: PathBuf) -> Result<(), String> {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all: Vec<Made> = read_json_strict("compilations.json")?;
-    if path.is_file() {
-        crate::history::recycle(std::slice::from_ref(&path))?;
+    crate::pathutil::reject_unc(&path)?;
+    {
+        let _g = MADE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let all: Vec<Made> = read_json_strict("compilations.json").map(sanitize_made)?;
+        if !all.iter().any(|m| crate::pathutil::same_path(&m.file, &path)) {
+            return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path.to_string_lossy() })));
+        }
     }
-    all.retain(|m| m.file != path);
+    if path.is_file()
+        && let Ok(clean) = crate::pathutil::normalize_existing(&path)
+        && clean.is_file()
+        && let Err(e) = crate::history::recycle(std::slice::from_ref(&clean))
+        && clean.exists()
+    {
+        return Err(e);
+    }
+    let _g = MADE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<Made> = read_json_strict("compilations.json").map(sanitize_made)?;
+    all.retain(|m| !crate::pathutil::same_path(&m.file, &path));
     write_json("compilations.json", &all)
 }
 
@@ -671,5 +745,29 @@ mod tests {
         assert_eq!((m.game_mode, m.lobby_type, m.clips.len()), (Some(22), Some(7), 1));
         assert_eq!(m.clips[0].start(), 200.0);
         assert!(m.clips[0].file.is_none());
+    }
+
+    #[test]
+    fn empty_spans_piece_never_panics_and_control_chars_stripped() {
+        let empty = Piece { spans: vec![], ..piece(0.0) };
+        assert_eq!((empty.start(), empty.end(), empty.duration()), (0.0, 0.0, 0.0));
+        let sanitized = sanitize_draft(Draft {
+            name: "x".into(),
+            groups: vec![Group {
+                match_id: 1,
+                player: 0,
+                hero: "axe".into(),
+                player_name: String::new(),
+                game_mode: None,
+                lobby_type: None,
+                league: None,
+                start_time: None,
+                clips: vec![empty],
+            }],
+        });
+        assert!(sanitized.groups.is_empty());
+        let dir = std::env::temp_dir();
+        let name = file_name(&dir, "bad\x01\x1Fname", clips::Lang::En);
+        assert!(!name.chars().any(char::is_control));
     }
 }
