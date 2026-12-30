@@ -6,7 +6,7 @@ import * as api from "./api.js";
 import { showHome } from "./list.js";
 import { mountDownloads } from "./downloads.js";
 import { showMatch } from "./match.js";
-import { confirmBusy, confirmStart, recordingMatch, showRecording, showRecordingFailed, startCompilation, startRecording } from "./record.js";
+import { confirmBusy, confirmStart, recordingMatch, recordingPhase, showRecording, showRecordingFailed, startCompilation, startRecording } from "./record.js";
 import { showCompile } from "./compile.js";
 import { showVideos } from "./videos.js";
 import { showMade } from "./made.js";
@@ -33,6 +33,7 @@ setInterval(() => {
 
 const view = document.getElementById("view");
 const confirmDialog = document.getElementById("confirm");
+const recConfirmDialog = document.getElementById("rec-confirm");
 const navButtons = [...document.querySelectorAll("[data-nav]")];
 const badge = document.getElementById("recording-badge");
 const pendingBadge = document.getElementById("pending-badge");
@@ -72,10 +73,19 @@ const refreshPending = () => api.compilationDraft().then(setPending).catch(() =>
 
 /** 每次切页自增，供异步加载页面在 await 回来后确认用户还没切走，避免旧请求覆盖新页面 */
 let navSeq = 0;
+/** 当前页注册的清理回调，切页时统一解绑全局监听与定时器 */
+let cleanups = [];
 
 function render() {
+  for (const fn of cleanups.splice(0)) {
+    try { fn(); } catch { /* 清理失败不影响换页 */ }
+  }
   const seq = ++navSeq;
   const alive = () => navSeq === seq;
+  const onCleanup = (fn) => {
+    if (alive()) cleanups.push(fn);
+    else fn();
+  };
   // 比赛页算在它是从哪进来的那一项下面；待录合集页和从它进的比赛页算在「待录合集」下面；
   // 做好的合集的页面和从它进的比赛页算在「高光视频」下面
   const at = current.name === "made" ? "videos"
@@ -91,16 +101,18 @@ function render() {
     case "recording": return showRecording(view, {
       onVideos: nav.videos,
       onRetry: retry,
+      onCleanup,
       cmp: { back: nav.compile, retry: () => recordCompilation({}), useRecorded: () => recordCompilation({ onlyRecorded: true }) },
     });
-    case "compile": return showCompile(view, { ...nav, alive, dialog: confirmDialog, recordCompilation });
-    case "made": return showMade(view, current.path, { ...nav, dialog: confirmDialog });
-    case "settings": return showSettings(view, { onSaved: settingsSaved });
+    case "compile": return showCompile(view, { ...nav, alive, onCleanup, dialog: confirmDialog, recordCompilation });
+    case "made": return showMade(view, current.path, { ...nav, alive, onCleanup, dialog: confirmDialog });
+    case "settings": return showSettings(view, { onSaved: settingsSaved, onCleanup });
     case "match": {
       const { from, made } = current;
       return showMatch(view, current.id, {
         ...nav,
         alive,
+        onCleanup,
         player: current.player,
         preselect: current.preselect,
         preselectProducts: current.preselectProducts,
@@ -108,8 +120,8 @@ function render() {
         backLabel: t(from === "videos" ? "nav.backVideos" : from === "compile" ? "rec.cmp.backCmp" : from === "made" ? "made.back" : "nav.backMatches"),
       });
     }
-    case "videos": return showVideos(view, { ...nav, alive, dialog: confirmDialog });
-    default: return showHome(view, confirmDialog, nav);
+    case "videos": return showVideos(view, { ...nav, alive, onCleanup, dialog: confirmDialog });
+    default: return showHome(view, confirmDialog, { ...nav, alive, onCleanup });
   }
 }
 
@@ -159,9 +171,11 @@ async function record(request) {
     return;
   }
   if (!(await confirmStart(confirmDialog, { count: clips.length, secs, minutes, overwrite }))) return;
+  settings.camera = camera;
+  if (!products?.length) settings.compile = compile;
   lastRequest = request;
   setRecording(true);
-  const started = startRecording(confirmDialog, {
+  const started = startRecording(recConfirmDialog, {
     matchId,
     player,
     hero,
@@ -201,16 +215,18 @@ async function recordCompilation({ camera = settings.camera, onlyRecorded = fals
     alert(e.message);
     return;
   }
+  const cam = camera === "player_view" ? "player_view" : "hero_chase";
   const todo = draft.groups.filter((g) => g.clips.some((c) => !c.recorded));
   if (!onlyRecorded && todo.length) {
     const count = todo.reduce((a, g) => a + g.clips.filter((c) => !c.recorded).length, 0);
     const minutes = (draft.estimated_secs / 60).toFixed(1);
     if (!(await confirmStart(confirmDialog, { count, matches: todo.length, secs: draft.secs, minutes }))) return;
   }
+  if (!onlyRecorded) settings.camera = cam;
   setRecording(true);
-  const started = startCompilation(confirmDialog, {
+  const started = startCompilation(recConfirmDialog, {
     draft,
-    camera: camera === "player_view" ? "player_view" : "hero_chase",
+    camera: cam,
     onlyRecorded,
     onFinished: (f) => {
       setRecording(false);
@@ -258,6 +274,8 @@ async function applyLanguage() {
   const [, names] = await Promise.all([loadLang(lang), api.heroNames(lang).catch(() => ({}))]);
   setHeroNames(names);
   applyStatic();
+  const phase = recordingPhase();
+  if (phase) badge.textContent = t(`nav.${phase}`);
   window.__TAURI__?.event?.emit("language-changed", lang).catch(() => {});
 }
 
@@ -269,11 +287,11 @@ async function start() {
   pendingBadge.addEventListener("click", () => nav.compile());
   // 没有系统标题栏，最小化、最大化、关闭自己做；关闭走的还是系统的关闭流程（录制中会先当作点了停止，见 src-tauri/src/main.rs）
   const win = window.__TAURI__.window.getCurrentWindow();
-  document.getElementById("win-min").addEventListener("click", () => win.minimize());
-  document.getElementById("win-max").addEventListener("click", () => win.toggleMaximize());
-  document.getElementById("win-close").addEventListener("click", () => win.close());
-  const syncMax = async () => document.body.classList.toggle("maximized", await win.isMaximized());
-  win.onResized(syncMax);
+  document.getElementById("win-min").addEventListener("click", () => win.minimize().catch(() => {}));
+  document.getElementById("win-max").addEventListener("click", () => win.toggleMaximize().catch(() => {}));
+  document.getElementById("win-close").addEventListener("click", () => win.close().catch(() => {}));
+  const syncMax = async () => document.body.classList.toggle("maximized", await win.isMaximized().catch(() => false));
+  win.onResized(syncMax).catch(() => {});
   syncMax();
   for (const b of navButtons) {
     b.addEventListener("click", () => {

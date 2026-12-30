@@ -13,13 +13,15 @@ const MODES = ["rec", "custom"];
 
 /** 录像不在本地时的比赛页（2026-11-20 起；原来只有一行红字「本地没有这场录像：路径」）：
  * 说明一下、给「重新下载录像」，边下边显示进度（和本地录像页同一套下载），下好了 `reopen` 打开比赛页；下不了说清楚原因 */
-function showMissing(view, matchId, { back, backLabel, reopen, alive = () => true }) {
+function showMissing(view, matchId, { back, backLabel, reopen, alive = () => true, onCleanup }) {
   const title = el("div", { class: "missing-title" }, t("match.missing.title"));
   const what = el("div", { class: "muted" }, t("match.missing.what"));
   const fill = el("div", { class: "bar-fill" });
   const bar = el("div", { class: "bar", hidden: true }, fill);
   const dl = el("button", { type: "button" }, t("match.missing.download"));
-  const cancel = el("button", { type: "button", hidden: true, onclick: () => api.cancelDownload(matchId) }, t("home.dl.cancel"));
+  const cancel = el("button", { type: "button", hidden: true, onclick: () => api.cancelDownload(matchId).catch(() => {}) }, t("home.dl.cancel"));
+  let activeOff = null;
+  onCleanup?.(() => { activeOff?.(); activeOff = null; });
   const idle = (text) => {
     title.textContent = t("match.missing.title");
     what.className = text ? "error" : "muted";
@@ -34,25 +36,28 @@ function showMissing(view, matchId, { back, backLabel, reopen, alive = () => tru
     what.className = "muted";
     title.textContent = t("match.missing.downloading");
     what.textContent = t("home.dl.finding", { id: matchId });
-    const off = await window.__TAURI__.event.listen("download-progress", ({ payload: p }) => {
-      if (String(p.match_id) !== String(matchId)) return;
-      const mb = (n) => (n / 1e6).toFixed(1);
-      if (p.stage === "finding_url") what.textContent = t("home.dl.finding", { id: matchId });
-      else if (p.stage === "waiting_for_url") what.textContent = t("home.dl.waiting", { secs: p.waited_secs, max: p.max_secs });
-      else if (p.stage === "saving") what.textContent = t("home.dl.saving");
-      else if (p.stage === "downloading") {
-        what.textContent = t(p.total ? "match.missing.progress" : "match.missing.progressNoTotal", { done: mb(p.done), total: p.total ? mb(p.total) : "" });
-        bar.hidden = !p.total;
-        if (p.total) fill.style.width = `${Math.min(100, (p.done / p.total) * 100)}%`;
-      }
-    });
+    let off = null;
     try {
+      off = await window.__TAURI__.event.listen("download-progress", ({ payload: p }) => {
+        if (String(p.match_id) !== String(matchId)) return;
+        const mb = (n) => (n / 1e6).toFixed(1);
+        if (p.stage === "finding_url") what.textContent = t("home.dl.finding", { id: matchId });
+        else if (p.stage === "waiting_for_url") what.textContent = t("home.dl.waiting", { secs: p.waited_secs, max: p.max_secs });
+        else if (p.stage === "saving") what.textContent = t("home.dl.saving");
+        else if (p.stage === "downloading") {
+          what.textContent = t(p.total ? "match.missing.progress" : "match.missing.progressNoTotal", { done: mb(p.done), total: p.total ? mb(p.total) : "" });
+          bar.hidden = !p.total;
+          if (p.total) fill.style.width = `${Math.min(100, (p.done / p.total) * 100)}%`;
+        }
+      });
+      activeOff = off;
       await api.downloadReplay(matchId);
-      off();
       if (alive()) reopen();
     } catch (e) {
-      off();
       if (alive()) idle(e?.kind === "cancelled" ? undefined : downloadError(e, matchId));
+    } finally {
+      off?.();
+      if (activeOff === off) activeOff = null;
     }
   });
   view.replaceChildren(
@@ -69,11 +74,11 @@ const PLAY_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="
  * 选好玩家，勾上上次录的片段（到「自定义」）或成品（到「推荐」）。镜头、拼成集锦本来就记着上次的 */
 /** `back` / `backLabel`：左上角的返回，从哪进来回哪（本地录像或已录视频） */
 export async function showMatch(view, matchId, opts) {
-  const { back, backLabel, record, player: wanted, preselect, preselectProducts, compile, cmpChanged, alive = () => true } = opts;
+  const { back, backLabel, record, player: wanted, preselect, preselectProducts, compile, cmpChanged, alive = () => true, onCleanup } = opts;
   // 录像不在本地了（已录视频、重新录点进来，录像已经删了）：说明情况，给「重新下载录像」，下好了再打开
   if (!(await api.hasReplay(matchId).catch(() => true))) {
     if (!alive()) return;
-    showMissing(view, matchId, { back, backLabel, alive, reopen: () => showMatch(view, matchId, opts) });
+    showMissing(view, matchId, { back, backLabel, alive, onCleanup, reopen: () => showMatch(view, matchId, opts) });
     return;
   }
   if (!alive()) return;
@@ -95,6 +100,7 @@ export async function showMatch(view, matchId, opts) {
   const preselectNote = el("p", { class: "warn", hidden: true });
   let clips = [];
   let picked = new Set();
+  let planError = null;
   // 「推荐」：这名玩家能生成的成品、勾了哪些（成品标识）
   let products = [];
   let chosen = new Set();
@@ -119,6 +125,7 @@ export async function showMatch(view, matchId, opts) {
   };
   const isInCmp = (c) => inCmp.some((g) => g.player === player && g.starts.some((s) => Math.abs(s - c.start) < 0.05));
   let toastTimer = null;
+  onCleanup?.(() => clearTimeout(toastTimer));
   const toast = (...children) => {
     clearTimeout(toastTimer);
     view.querySelector(".cmp-toast")?.remove();
@@ -127,25 +134,29 @@ export async function showMatch(view, matchId, opts) {
     toastTimer = setTimeout(() => box.remove(), 6000);
   };
   cmpBtn.addEventListener("click", async () => {
+    const targetPlayer = player;
+    const targetHero = current().hero;
     const sel = clips.filter((c) => picked.has(c.index));
     if (!sel.length) return;
     cmpBtn.disabled = true;
     try {
       const before = (await api.compilationDraft()).clips;
-      const draft = await api.compilationAdd(matchId, player, settings.rules, sel.map((c) => c.index));
-      syncCmp(draft);
+      const draft = await api.compilationAdd(matchId, targetPlayer, settings.rules, sel.map((c) => c.index));
       cmpChanged?.(draft);
+      if (!alive()) return;
+      syncCmp(draft);
       const added = draft.clips - before;
       toast(el("span", {}, added
-        ? t("cmp.added", { hero: heroName(current().hero), n: added, matches: draft.groups.length, clips: draft.clips })
+        ? t("cmp.added", { hero: heroName(targetHero), n: added, matches: draft.groups.length, clips: draft.clips })
         : t("cmp.addedNone")),
         compile ? el("button", { type: "button", class: "link", onclick: compile }, t("cmp.goto")) : null);
-      // 加进去了就不再勾着，免得再点一次
-      picked = new Set();
+      // 加进去了就不再勾着，免得再点一次；如果用户已切到别的英雄，不动新英雄的勾选
+      if (player === targetPlayer) picked = new Set();
     } catch (e) {
-      toast(el("span", { class: "error" }, e.message));
+      if (alive()) toast(el("span", { class: "error" }, e.message));
+    } finally {
+      if (alive()) renderClips();
     }
-    renderClips();
   });
   api.compilationDraft().then((d) => {
     if (!alive()) return;
@@ -181,7 +192,6 @@ export async function showMatch(view, matchId, opts) {
   setCamera(cameraValue);
   const camera = el("div", { class: "segmented", role: "radiogroup", "aria-label": t("match.camera") }, cameraButtons);
   recordBtn.addEventListener("click", () => {
-    settings.camera = cameraValue;
     const minutes = (list) => (list.reduce((a, c) => a + c.estimated_secs, 0) / 60).toFixed(1);
     if (mode === "rec") {
       const ids = products.filter((x) => chosen.has(x.id)).map((x) => x.id);
@@ -196,7 +206,6 @@ export async function showMatch(view, matchId, opts) {
     }
     const sel = clips.filter((c) => picked.has(c.index));
     if (!sel.length) return;
-    settings.compile = compileValue;
     record({
       matchId,
       player,
@@ -381,6 +390,10 @@ export async function showMatch(view, matchId, opts) {
    * 已生成的点卡片直接播放，没生成的点了勾选。
    * 卡片里不列选了哪几段（2026-11-18 用户：文字、小标签都不好看）：勾上后时间线上亮的就是它要用的片段 */
   function renderProducts() {
+    if (planError) {
+      productsBox.replaceChildren(el("p", { class: "error", style: "margin:0" }, planError));
+      return;
+    }
     const card = (x) => {
       // 击杀集锦、助攻集锦（都太少时合成的高光集锦）按击杀、助攻次数说；高光时刻（同一种合成一个，2026-11-18 用户定）按次数说，只有一次就写时间
       const units = { kills: "product.unitKills", assists: "product.unitAssists", highlights: "product.unitKillsAssists" };
@@ -437,6 +450,11 @@ export async function showMatch(view, matchId, opts) {
     renderTimeline();
     renderChips();
     renderProducts();
+    if (planError) {
+      clipsBox.replaceChildren(el("p", { class: "error" }, planError));
+      renderSummary();
+      return;
+    }
     if (!clips.length) {
       clipsBox.replaceChildren();
       renderSummary();
@@ -474,10 +492,10 @@ export async function showMatch(view, matchId, opts) {
 
   async function replan() {
     const seq = ++planSeq;
-    let planError = null;
     try {
       const res = await api.plan(matchId, player, settings.rules, resolve(settings.language));
       if (seq !== planSeq || !alive()) return;
+      planError = null;
       ({ clips, products } = res);
     } catch (e) {
       if (seq !== planSeq || !alive()) return;
@@ -491,8 +509,6 @@ export async function showMatch(view, matchId, opts) {
     if (planError) {
       preselectNote.hidden = true;
       renderClips();
-      // renderClips 在 clips 为空时会清空 clipsBox，错误信息放它后面才不会被抹掉
-      clipsBox.replaceChildren(el("p", { class: "error" }, planError));
       return;
     }
     if (pendingProducts) {
@@ -543,7 +559,16 @@ export async function showMatch(view, matchId, opts) {
       num("damage_gap", 0.5), num("max_lead"), num("post", 0.5), num("merge_gap"), num("keep_gap"),
       el("div", {}, el("button", {
         type: "button",
-        onclick: async () => { settings.rules = await api.defaultRules(); persist(); renderRules(); replan(); },
+        onclick: async () => {
+          try {
+            settings.rules = await api.defaultRules();
+            persist();
+            renderRules();
+            replan();
+          } catch (e) {
+            alert(e.message);
+          }
+        },
       }, t("rules.reset"))),
     );
   }
@@ -573,6 +598,7 @@ export async function showMatch(view, matchId, opts) {
     }
   };
   document.addEventListener("mouseup", onMouseBack);
+  onCleanup?.(() => document.removeEventListener("mouseup", onMouseBack));
   // 「推荐」｜「自定义」两段切换，和镜头、录制画面的切换一样
   const modeButtons = MODES.map((m) => el("button", { type: "button", role: "radio", onclick: () => setMode(m) }, t(`match.tab.${m}`)));
   const productsBox = el("div");

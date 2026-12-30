@@ -67,6 +67,9 @@ export function watchPlayback(video, name) {
 
   // 界面有没有卡：看两次画面之间隔了多久。窗口最小化或切到后台时浏览器本来就不画，不算
   let lastFrame = performance.now();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) lastFrame = performance.now();
+  }, { signal: off.signal });
   const frame = (now) => {
     if (session !== s) return;
     if (!document.hidden) {

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU, keybd_event};
@@ -140,14 +140,73 @@ impl Ui {
     /// 截下游戏窗口客户区的像素（截的是屏幕，游戏要在前台）
     pub fn grab(&self) -> Result<Frame> {
         let (w, h) = (self.width, self.height);
+        if w <= 0 || h <= 0 {
+            bail!("游戏窗口客户区尺寸无效：{w}×{h}");
+        }
+        let len = usize::try_from(w)
+            .ok()
+            .and_then(|w| usize::try_from(h).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)))
+            .context("游戏窗口截图尺寸溢出")?;
         let origin = self.origin();
-        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let mut pixels = vec![0u8; len];
+
+        struct ScreenDc(HDC);
+        impl Drop for ScreenDc {
+            fn drop(&mut self) {
+                unsafe {
+                    ReleaseDC(None, self.0);
+                }
+            }
+        }
+        struct MemDc(HDC);
+        impl Drop for MemDc {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+        struct Bmp(HBITMAP);
+        impl Drop for Bmp {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DeleteObject(self.0);
+                }
+            }
+        }
+        struct Selected(HDC, HGDIOBJ);
+        impl Drop for Selected {
+            fn drop(&mut self) {
+                unsafe {
+                    SelectObject(self.0, self.1);
+                }
+            }
+        }
+
         unsafe {
             let screen = GetDC(None);
+            if screen.is_invalid() {
+                bail!("GetDC 失败");
+            }
+            let _screen = ScreenDc(screen);
             let mem = CreateCompatibleDC(screen);
+            if mem.is_invalid() {
+                bail!("CreateCompatibleDC 失败");
+            }
+            let _mem = MemDc(mem);
             let bmp = CreateCompatibleBitmap(screen, w, h);
+            if bmp.is_invalid() {
+                bail!("CreateCompatibleBitmap 失败");
+            }
+            let _bmp = Bmp(bmp);
             let old = SelectObject(mem, bmp);
+            if old.is_invalid() {
+                bail!("SelectObject 失败");
+            }
+            let _sel = Selected(mem, old);
             BitBlt(mem, 0, 0, w, h, screen, origin.x, origin.y, SRCCOPY)?;
+            // MSDN 要求 GetDIBits 调用前位图不能仍选在 DC 里，先恢复旧对象再读取像素
+            drop(_sel);
             let mut info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -160,11 +219,10 @@ impl Ui {
                 },
                 ..Default::default()
             };
-            GetDIBits(mem, bmp, 0, h as u32, Some(pixels.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
+            let rows = GetDIBits(mem, bmp, 0, h as u32, Some(pixels.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+            if rows == 0 {
+                bail!("GetDIBits 失败");
+            }
         }
         Ok(Frame { width: w, height: h, bgra: pixels })
     }

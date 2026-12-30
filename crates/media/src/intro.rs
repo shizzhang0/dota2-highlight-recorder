@@ -117,6 +117,9 @@ impl Ffmpeg {
     /// 画出片头图层：`w`×`h` 的透明 PNG，写到 `dir/intro.png`。`dir` 放中间文件，调用方负责删。
     /// 视频类型和战绩都空着时是合集的换场标签（2026-12-10）：只有立绘、英雄名、玩家名，黑底矮一点
     pub fn intro_layer(&self, card: &Card, w: u32, h: u32, dir: &Path) -> Result<PathBuf> {
+        if w == 0 || h == 0 {
+            bail!("视频尺寸无效：{w}x{h}");
+        }
         let Some((bold, regular)) = fonts() else { bail!("系统里没有微软雅黑（msyh.ttc / msyhbd.ttc）") };
         std::fs::create_dir_all(dir).context("建不了片头的临时文件夹")?;
         let s = h as f64 / 1080.0;
@@ -183,6 +186,9 @@ impl Ffmpeg {
     /// 合集开头的标题卡（`Title`）：`TITLE_SECS` 秒、`w`×`h`、60 帧的视频，声音是静音（从 `first` 的声音轨取、音量调成 0，
     /// 采样率和后面的片段一样）。底图是 `first` 第 1 秒的一帧。`dir` 放中间文件，调用方负责删
     pub fn title_clip(&self, codec: Codec, t: &Title, first: &Path, w: u32, h: u32, dir: &Path) -> Result<PathBuf> {
+        if w == 0 || h == 0 {
+            bail!("视频尺寸无效：{w}x{h}");
+        }
         let Some((bold, regular)) = fonts() else { bail!("系统里没有微软雅黑（msyh.ttc / msyhbd.ttc）") };
         std::fs::create_dir_all(dir).context("建不了标题卡的临时文件夹")?;
         let first = std::path::absolute(first).context("片段路径不对")?;
@@ -199,10 +205,11 @@ impl Ffmpeg {
         {
             name_size = (name_size * max_w * s / measured as f64).max(44.0);
         }
-        // 英雄图一排，最宽 1700，放不下就缩小
-        let n = t.heroes.len();
+        // 英雄图一排，最多展示 10 个（避免英雄过多时图宽缩到 0 或负值），最宽 1700
+        let shown_heroes = &t.heroes[..t.heroes.len().min(10)];
+        let n = shown_heroes.len();
         let gap = 27.0;
-        let pic_w = if n == 0 { 0.0 } else { ((1700.0 - gap * (n - 1) as f64) / n as f64).min(225.0) };
+        let pic_w = if n == 0 { 0.0 } else { ((1700.0 - gap * (n - 1) as f64) / n as f64).clamp(64.0, 225.0) };
         let pic_h = pic_w * 126.0 / 225.0;
         let row_w = pic_w * n as f64 + gap * n.saturating_sub(1) as f64;
         let (label_size, cap_size) = (28.0, 22.0);
@@ -213,8 +220,10 @@ impl Ffmpeg {
         let row_y = name_y + name_size * 1.3 + 54.0;
         let cap_y = row_y + pic_h + 12.0;
 
+        // 首段不足 1 秒时取中点，避免 -ss 1 抽不到帧
+        let bg_seek = crate::mp4_duration(&first).map(|d| (d / 2.0).clamp(0.0, 1.0)).unwrap_or(0.0);
         let mut cmd = self.command();
-        cmd.current_dir(dir).args(["-ss", "1", "-i"]).arg(&first);
+        cmd.current_dir(dir).args(["-ss", &format!("{bg_seek:.3}"), "-i"]).arg(&first);
         // 底图：模糊、压暗，四周再暗一些
         let mut g = format!(
             "[0:v]scale={w}:{h},setsar=1,gblur=sigma={},colorchannelmixer=rr=0.45:gg=0.45:bb=0.45,vignette=angle=PI/4,format=rgba[b0];",
@@ -227,7 +236,7 @@ impl Ffmpeg {
             format!("drawtext=fontfile={}:{}:x=(w-text_w)/2:y={}:fontsize={}:fontcolor={GOLD}:{SHADOW}", filter_path(&bold), text(dir, "label.txt", &t.label)?, px(label_y), px(label_size)),
             format!("drawtext=fontfile={}:{name_file}:x=(w-text_w)/2:y={}:fontsize={}:fontcolor=white:{SHADOW}", filter_path(&bold), px(name_y), px(name_size)),
         ];
-        for (i, (pic, hero)) in t.heroes.iter().enumerate() {
+        for (i, (pic, hero)) in shown_heroes.iter().enumerate() {
             let x = (width - row_w) / 2.0 + i as f64 * (pic_w + gap);
             if let Some(bytes) = pic {
                 let file = format!("pic{i}.webp");
@@ -260,15 +269,21 @@ impl Ffmpeg {
             bail!("ffmpeg 画标题卡出错：{}", String::from_utf8_lossy(&o.stderr).trim());
         }
 
-        // 一张图循环成几秒的画面；声音取第一段开头一点、音量调成 0、补静音到同样长
+        // 一张图循环成几秒的画面；首段有音轨就取其开头补静音，否则直接生成 48kHz 立体声静音
         let secs = format!("{TITLE_SECS:.2}");
         let out = dir.join("title.mp4");
-        let o = self
-            .command()
-            .current_dir(dir)
-            .args(["-loop", "1", "-framerate", "60", "-t", &secs, "-i", "card.png", "-i"])
-            .arg(&first)
-            .args(["-filter_complex", &format!("[1:a]atrim=end=0.1,volume=0,apad,atrim=end={secs}[a]"), "-map", "0:v", "-map", "[a]", "-t", &secs, "-c:v", codec.name()])
+        let has_audio = crate::mp4_has_audio(&first).unwrap_or(false);
+        let mut cmd = self.command();
+        cmd.current_dir(dir).args(["-loop", "1", "-framerate", "60", "-t", &secs, "-i", "card.png"]);
+        if has_audio {
+            cmd.arg("-i")
+                .arg(&first)
+                .args(["-filter_complex", &format!("[1:a]atrim=end=0.1,volume=0,apad,atrim=end={secs}[a]"), "-map", "0:v", "-map", "[a]"]);
+        } else {
+            cmd.args(["-f", "lavfi", "-t", &secs, "-i", "anullsrc=r=48000:cl=stereo", "-map", "0:v", "-map", "1:a"]);
+        }
+        let o = cmd
+            .args(["-t", &secs, "-c:v", codec.name()])
             .args(codec.quality_args())
             .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "title.mp4"])
             .stdin(Stdio::null())

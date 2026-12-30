@@ -3,15 +3,81 @@
 //! 游戏带 `-netconport <端口>` 启动后会在本机监听该端口：连上后收到的是控制台输出（逐行文本），
 //! 发过去的每一行都当作一条控制台命令执行。
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+
+/// 读线程与调用方之间的最大缓冲行数；满了丢弃最旧的行，避免读线程阻塞反压游戏 TCP 或停写 console.log
+const MAX_QUEUED_LINES: usize = 4096;
+
+struct LineQueue {
+    buf: VecDeque<String>,
+    closed: bool,
+}
+
+struct LineChannel {
+    state: Mutex<LineQueue>,
+    cv: Condvar,
+}
+
+impl LineChannel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LineQueue { buf: VecDeque::with_capacity(256), closed: false }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn push(&self, line: String) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.buf.len() >= MAX_QUEUED_LINES {
+            g.buf.pop_front();
+        }
+        g.buf.push_back(line);
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(line) = g.buf.pop_front() {
+                return Ok(line);
+            }
+            if g.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RecvTimeoutError::Timeout);
+            };
+            let (guard, res) = self.cv.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner());
+            g = guard;
+            if res.timed_out() && g.buf.is_empty() {
+                return Err(if g.closed { RecvTimeoutError::Disconnected } else { RecvTimeoutError::Timeout });
+            }
+        }
+    }
+}
+
+fn decode_line(raw: &[u8]) -> String {
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    String::from_utf8_lossy(trimmed).into_owned()
+}
 
 /// 发一条不需要读回应的控制台命令（例如 `quit`），不启动后台读线程
 pub fn send_once(port: u16, command: &str) -> Result<()> {
@@ -27,7 +93,7 @@ pub fn send_once(port: u16, command: &str) -> Result<()> {
 
 pub struct Netcon {
     stream: TcpStream,
-    lines: Receiver<String>,
+    lines: Arc<LineChannel>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -53,21 +119,30 @@ impl Netcon {
     }
 
     fn connect_inner(port: u16, mut log: Option<File>) -> Result<Self> {
-        let stream = TcpStream::connect(("127.0.0.1", port))
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .with_context(|| format!("连不上游戏控制台 127.0.0.1:{port}，游戏是否带 -netconport {port} 启动？"))?;
-        let reader = BufReader::new(stream.try_clone()?);
-        let (tx, lines) = mpsc::channel();
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let lines = LineChannel::new();
+        let tx = lines.clone();
         let started = Instant::now();
         let reader = std::thread::spawn(move || {
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                if let Some(f) = log.as_mut() {
-                    let _ = writeln!(f, "{:>8.2} {line}", started.elapsed().as_secs_f32());
-                }
-                if tx.send(line).is_err() {
-                    break;
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = decode_line(&raw);
+                        if let Some(f) = log.as_mut() {
+                            let _ = writeln!(f, "{:>8.2} {line}", started.elapsed().as_secs_f32());
+                        }
+                        tx.push(line);
+                    }
                 }
             }
+            tx.close();
         });
         Ok(Self { stream, lines, reader: Some(reader) })
     }
@@ -109,17 +184,35 @@ impl Netcon {
         self.drain(Duration::from_millis(100), Duration::from_millis(500));
         self.send(&format!("demo_gototick {tick}"))?;
         let done = format!("Demo Skipping finished at tick {tick}");
-        self.wait_for(timeout, |l| l.contains(&done)).map(drop).with_context(|| format!("跳到 tick {tick} 没有完成"))
+        self.wait_for(timeout, |l| matches_seek_done(l, &done))
+            .map(drop)
+            .with_context(|| format!("跳到 tick {tick} 没有完成"))
     }
 
     /// 收集 `quiet` 时间内没有新输出为止（最多 `max`）的所有输出行
     pub fn drain(&self, quiet: Duration, max: Duration) -> Vec<String> {
         let started = Instant::now();
+        let mut last_rx = started;
         let mut out = Vec::new();
-        while started.elapsed() < max {
-            match self.lines.recv_timeout(quiet) {
-                Ok(line) => out.push(line),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        while let Some(max_left) = max.checked_sub(started.elapsed()) {
+            if crate::cancel::requested() {
+                break;
+            }
+            let Some(quiet_left) = quiet.checked_sub(last_rx.elapsed()) else {
+                break;
+            };
+            let wait = quiet_left.min(max_left).min(Duration::from_millis(250));
+            match self.lines.recv_timeout(wait) {
+                Ok(line) => {
+                    out.push(line);
+                    last_rx = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if last_rx.elapsed() >= quiet {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         out
@@ -140,5 +233,36 @@ impl Netcon {
             }
         }
         None
+    }
+}
+
+fn matches_seek_done(line: &str, done: &str) -> bool {
+    line.trim_end().ends_with(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_line_survives_invalid_utf8_and_strips_crlf() {
+        let s = decode_line(b"hello \xFF\xFE world\r\n");
+        assert!(s.starts_with("hello ") && s.ends_with(" world"));
+        assert!(!s.contains('\r') && !s.contains('\n'));
+    }
+
+    #[test]
+    fn line_channel_drops_oldest_without_blocking() {
+        let ch = LineChannel::new();
+        for i in 0..(MAX_QUEUED_LINES + 5) {
+            ch.push(format!("line {i}"));
+        }
+        assert_eq!(ch.recv_timeout(Duration::from_millis(10)).unwrap(), "line 5");
+    }
+
+    #[test]
+    fn seek_done_does_not_prefix_match_longer_tick() {
+        assert!(matches_seek_done("[Demo] Demo Skipping finished at tick 123  ", "Demo Skipping finished at tick 123"));
+        assert!(!matches_seek_done("[Demo] Demo Skipping finished at tick 1234", "Demo Skipping finished at tick 123"));
     }
 }

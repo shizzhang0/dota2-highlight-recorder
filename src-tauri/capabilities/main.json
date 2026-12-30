@@ -1,15 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "前端只用 invoke 调自己的命令（不需要声明）和 event.listen 收事件；主窗口没有系统标题栏，最小化、最大化、关闭、拖动由导航栏自己做（2026-11-11）",
+  "identifier": "main",
+  "description": "主窗口权限：事件监听/广播（语言切换同步给辅助窗口）与自定义标题栏窗口控制",
   "windows": [
-    "main",
-    "overlay",
-    "prompt"
+    "main"
   ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "core:event:allow-emit",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",

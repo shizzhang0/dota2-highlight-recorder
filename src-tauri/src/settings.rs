@@ -124,6 +124,16 @@ fn read_from(p: &Path) -> Option<Settings> {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(Settings::migrated)
 }
 
+fn read_strict(p: &Path) -> Result<Settings, String> {
+    match std::fs::read_to_string(p) {
+        Ok(s) => serde_json::from_str::<Settings>(&s)
+            .map(Settings::migrated)
+            .map_err(|e| crate::uierr::detail("err.saveSettings", format!("{}: {e}", p.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(crate::uierr::detail("err.saveSettings", format!("{}: {e}", p.display()))),
+    }
+}
+
 fn write_atomic(p: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -136,19 +146,39 @@ fn write_atomic(p: &Path, settings: &Settings) -> Result<(), String> {
 }
 
 fn save_to(p: &Path, mut settings: Settings) -> Result<(), String> {
-    // 实测录制速度由后端在录制结束后写入；前端缓存的 settings 往往是启动时读的旧值，
-    // 保存用户改动的设置时保留磁盘上最新的实测速度，避免被前端旧缓存覆盖
-    if let Some(disk) = read_from(p) {
-        settings.measured_speed = disk.measured_speed;
-        settings.measured_speeds = disk.measured_speeds;
+    // 实测录制速度由后端写入；ffmpeg 路径仅允许从磁盘配置文件或环境变量指定，防止前端 IPC 注入任意可执行路径
+    match read_from(p) {
+        Some(disk) => {
+            settings.measured_speed = disk.measured_speed;
+            settings.measured_speeds = disk.measured_speeds;
+            settings.ffmpeg = disk.ffmpeg;
+        }
+        None => {
+            settings.ffmpeg.clear();
+        }
     }
     write_atomic(p, &settings)
 }
 
-#[tauri::command]
-pub fn get_settings() -> Settings {
+/// 后端内部同步读取当前设置
+pub fn current() -> Settings {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     path().and_then(|p| read_from(&p)).unwrap_or_default()
+}
+
+/// 持锁原子读改写设置：读盘出错（如文件损坏/杀软占用）时直接返回错误，绝不用默认值清空用户设置
+pub fn update(f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let p = path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut settings = read_strict(&p)?;
+    f(&mut settings);
+    write_atomic(&p, &settings)?;
+    Ok(settings)
+}
+
+#[tauri::command(async)]
+pub fn get_settings() -> Settings {
+    current()
 }
 
 impl Settings {
@@ -162,20 +192,16 @@ impl Settings {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_settings(settings: Settings) -> Result<(), String> {
     let p = path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     save_to(&p, settings)
 }
 
-/// 录制结束后由后端更新实测速度（持锁读改写，避免和前端保存设置互相覆盖）
+/// 录制结束后由后端更新实测速度（持锁严格读改写，避免并发覆盖或读失败清空设置）
 pub fn record_speed(speed: f32) -> Result<(), String> {
-    let p = path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut settings = read_from(&p).unwrap_or_default();
-    settings.add_speed(speed);
-    write_atomic(&p, &settings)
+    update(|s| s.add_speed(speed)).map(drop)
 }
 
 /// 设置页背景音乐的「找到 N 首」：文件夹里（含子文件夹）能当背景音乐的文件有几个
@@ -189,13 +215,30 @@ pub async fn music_count(dir: String) -> usize {
 }
 
 /// 设置页「选择文件夹」：Windows 的选文件夹对话框，从 `start` 打开，挂在主窗口下面；取消时为 None。
-/// 自己调系统对话框（IFileOpenDialog），不为这一个对话框加 tauri 的对话框插件
+/// 在独立短生命周期 STA 线程运行（避免 Tokio 工作线程已初始化为 MTA 导致 RPC_E_CHANGED_MODE），并防止并发双开
 #[tauri::command]
 pub async fn pick_folder(app: tauri::AppHandle, start: String) -> Option<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tauri::Manager;
+    static PICKING: AtomicBool = AtomicBool::new(false);
+    if PICKING.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    struct PickGuard;
+    impl Drop for PickGuard {
+        fn drop(&mut self) {
+            PICKING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = PickGuard;
     // 窗口句柄是裸指针，不能直接带到别的线程，先转成整数
     let owner = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map_or(0, |h| h.0 as isize);
-    tauri::async_runtime::spawn_blocking(move || folder_dialog(owner, start.trim())).await.ok().flatten()
+    let start = start.trim().to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("folder-dialog".into()).spawn(move || {
+        let _ = tx.send(folder_dialog(owner, &start));
+    });
+    tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten()).await.ok().flatten()
 }
 
 fn folder_dialog(owner: isize, start: &str) -> Option<String> {
@@ -274,6 +317,26 @@ mod tests {
         assert_eq!(after.language, "en");
         assert_eq!(after.measured_speeds, vec![0.75, 0.82]);
         assert_eq!(after.measured_speed, Some(0.82));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_preserves_ffmpeg_and_strict_read_rejects_corrupt_json() {
+        let dir = std::env::temp_dir().join(format!("d2hr-settings-sec-{}", std::process::id()));
+        let p = dir.join("settings.json");
+        let initial = Settings { ffmpeg: r"C:\tools\ffmpeg.exe".into(), ..Settings::default() };
+        write_atomic(&p, &initial).unwrap();
+
+        // 前端试图把 ffmpeg 改成任意可执行文件：必须被忽略并保留磁盘原值
+        let injected = Settings { ffmpeg: r"C:\Windows\System32\calc.exe".into(), language: "en".into(), ..Settings::default() };
+        save_to(&p, injected).unwrap();
+        let after = read_from(&p).unwrap();
+        assert_eq!(after.ffmpeg, r"C:\tools\ffmpeg.exe");
+        assert_eq!(after.language, "en");
+
+        // 损坏的设置文件不能被 read_strict 当成默认值覆盖
+        std::fs::write(&p, "{bad json").unwrap();
+        assert!(read_strict(&p).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

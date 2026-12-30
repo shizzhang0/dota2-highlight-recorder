@@ -58,14 +58,16 @@ pub fn run(dir: &Path, ids: &[u64], o: &Options) -> Result<()> {
         println!("有重复的比赛 ID，每场只放一次。");
     }
     let ids = unique;
-    // 先把录像都找齐，免得游戏开起来才发现少一场
+    // 先把录像都找齐，免得游戏开起来才发现少一场；并核对它们都在游戏自己的 replays 目录中
     let mut lens = Vec::new();
     for &id in &ids {
         let path = dir.join(format!("{id}.dem"));
         if !path.is_file() {
             bail!("本地没有这场录像：{}\n请先在游戏的「观战 → 比赛记录」里找到这场比赛，点「下载」。", path.display());
         }
-        lens.push(replay::peek(&path)?.playback_time);
+        crate::ensure_in_game_replays(id)?;
+        let len = replay::peek(&path)?.playback_time;
+        lens.push(if len.is_finite() && len > 0.0 { len } else { 3600.0 });
     }
     let total: f32 = lens.iter().sum();
     println!(
@@ -150,17 +152,26 @@ pub fn run(dir: &Path, ids: &[u64], o: &Options) -> Result<()> {
     Ok(())
 }
 
-/// 让游戏退出，等到窗口没了才返回 true。只发一次不够：2026-11-26 放完两场，回主菜单 3 秒后发的 `quit`
-/// 游戏没理（刚回主菜单还在加载，和录制那边 2026-11-20 启动中途发 `quit` 被忽略一样），
-/// 而且发完程序马上退出、连接一断，游戏也可能没读到。所以连接一直开着，没退就隔几秒再发
+/// 让游戏退出，等到窗口没了才返回 true。每次重试同时尝试现有连接与 `send_once` 重连，
+/// 窗口连续 30 秒未响应则主动结束 `dota2.exe`，避免连接断了或游戏卡死时干等 3 分钟
 fn quit_until_gone(s: &mut Session) -> bool {
     let started = Instant::now();
-    while game::window::dota_window().is_ok() {
+    let mut hung_since: Option<Instant> = None;
+    let mut ended = false;
+    while let Ok(w) = game::window::dota_window() {
         if started.elapsed() > QUIT_WAIT {
             return false;
         }
-        // 游戏退出时连接会断，发不出去不要紧，看窗口
         let _ = s.con().send("quit");
+        let _ = game::netcon::send_once(2121, "quit");
+        if game::window::is_hung(w) {
+            let since = *hung_since.get_or_insert_with(Instant::now);
+            if !ended && since.elapsed() >= Duration::from_secs(30) && game::window::end_process(w).is_ok() {
+                ended = true;
+            }
+        } else {
+            hung_since = None;
+        }
         std::thread::sleep(QUIT_RETRY);
     }
     true
@@ -180,8 +191,9 @@ fn play(s: &mut Session, rx: &gsi::Listener, id: u64, len: f32, speed: f32) -> R
     s.con().send("demo_resume")?;
 
     let start = Instant::now();
-    // 正常是 len / speed；暂停多、机器慢也不该超过两倍再加 10 分钟
-    let limit = Duration::from_secs_f32(len / speed * 2.0 + 600.0);
+    // 正常是 len / speed；暂停多、机器慢也不该超过两倍再加 10 分钟（清洗异常 len 防止 Duration panic）
+    let safe_len = if len.is_finite() && len > 0.0 { len } else { 3600.0 };
+    let limit = Duration::from_secs_f32((safe_len / speed.max(0.25) * 2.0 + 600.0).min(86400.0));
     let mut last_packet = Instant::now();
     let mut last_clock: Option<i64> = None;
     let mut clock_moved = Instant::now();

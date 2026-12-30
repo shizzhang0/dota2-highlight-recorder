@@ -58,8 +58,7 @@ pub fn list(dir: impl AsRef<Path>) -> Result<Vec<LocalReplay>> {
     let dir = dir.as_ref();
     let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
     let mut out = Vec::new();
-    for entry in entries {
-        let entry = entry?;
+    for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("dem")) {
             continue;
@@ -67,8 +66,12 @@ pub fn list(dir: impl AsRef<Path>) -> Result<Vec<LocalReplay>> {
         let Some(match_id) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let meta = entry.metadata()?;
-        out.push(LocalReplay { path, match_id, size: meta.len(), modified: meta.modified()? });
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        out.push(LocalReplay { path, match_id, size: meta.len(), modified });
     }
     out.sort_by_key(|r| std::cmp::Reverse(r.modified));
     Ok(out)
@@ -213,22 +216,35 @@ pub fn awards(path: impl AsRef<Path>) -> Result<Vec<usize>> {
     guard(path, || awards_of(path))
 }
 
+fn player_slots(teams: &[i32]) -> Vec<Option<u32>> {
+    let mut seen = [0u32; 2];
+    teams
+        .iter()
+        .map(|&team| match team {
+            2 => {
+                let s = seen[0];
+                seen[0] += 1;
+                Some(s)
+            }
+            3 => {
+                let s = 128 + seen[1];
+                seen[1] += 1;
+                Some(s)
+            }
+            // 教练/观众不是上场玩家，保留 None 以维持 player_id 下标对齐
+            _ => None,
+        })
+        .collect()
+}
+
 fn awards_of(path: &Path) -> Result<Vec<usize>> {
     let file = File::open(path).with_context(|| format!("打不开录像 {}", path.display()))?;
     let mut parser = Parser::from_reader(BufReader::new(file)).with_context(|| format!("读不了录像 {}", path.display()))?;
     // 玩家序号 → 位置号：同一方按出现的先后数
-    let slots: Vec<u32> = match parser.replay_info().game_info.as_ref().and_then(|g| g.dota.as_ref()) {
+    let slots = match parser.replay_info().game_info.as_ref().and_then(|g| g.dota.as_ref()) {
         Some(dota) => {
-            let mut seen = [0u32; 2];
-            dota.player_info
-                .iter()
-                .map(|p| {
-                    let dire = p.game_team() == 3;
-                    let k = &mut seen[dire as usize];
-                    *k += 1;
-                    if dire { 128 + *k - 1 } else { *k - 1 }
-                })
-                .collect()
+            let teams: Vec<i32> = dota.player_info.iter().map(|p| p.game_team()).collect();
+            player_slots(&teams)
         }
         None => bail!("录像里没有 Dota 2 比赛信息：{}", path.display()),
     };
@@ -239,7 +255,7 @@ fn awards_of(path: &Path) -> Result<Vec<usize>> {
     let mvps = fields(&raw, 3).into_iter().flat_map(|m| fields(m, 9)).flat_map(|d| fields(d, 1));
     Ok(mvps
         .filter_map(|d| varint_field(d, 1))
-        .filter_map(|slot| slots.iter().position(|&s| u64::from(s) == slot))
+        .filter_map(|slot| slots.iter().position(|&s| s.map(u64::from) == Some(slot)))
         .collect())
 }
 
@@ -308,7 +324,6 @@ fn varint_field(b: &[u8], num: u64) -> Option<u64> {
     each(b).find(|&(n, kind, _, _)| n == num && kind == 0).map(|(_, _, v, _)| v)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +368,23 @@ mod tests {
         assert!(!summary(MODE_CUSTOM, 10).regular());
         // 1v1 中路单挑：模式认不认得都看人数
         assert!(!summary(21, 2).regular());
+    }
+
+    #[test]
+    fn player_slots_skip_non_playing_teams_without_shifting_indices() {
+        let slots = player_slots(&[1, 2, 2, 3]);
+        assert_eq!(slots, vec![None, Some(0), Some(1), Some(128)]);
+    }
+
+    #[test]
+    fn list_ignores_dem_directories() {
+        let dir = std::env::temp_dir().join(format!("d2hr_replay_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("12345.dem")).unwrap();
+        std::fs::write(dir.join("67890.dem"), b"x").unwrap();
+        let got = list(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].match_id, 67890);
     }
 }

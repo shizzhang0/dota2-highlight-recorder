@@ -17,8 +17,6 @@ ROOT = Path(__file__).resolve().parent.parent
 TAURI = ROOT / "src-tauri"
 OUT = ROOT / "dist" / "release"
 REPO = "shizzhang0/dota2-highlight-recorder"
-# Tauri 命令行版本跟着 Cargo.lock 里的 tauri 走（命令行和库的版本号不完全一一对应，取同一时期的）
-TAURI_CLI = "@tauri-apps/cli@2.12.4"
 KEY_FILE = Path.home() / ".tauri" / "dota2-highlight-recorder.key"
 # 文件名不带版本号：README 的下载链接指向 releases/latest/download/<这个名字>，永远是最新版（同 helper2）
 STABLE_SETUP = "dota2-highlight-recorder-setup.exe"
@@ -64,12 +62,14 @@ def sha256(p):
 
 
 def sub_one(path, pattern, repl):
-    """只替换一处，替换不到就报错——宁可停下来，不要发出一个版本号没改全的包"""
-    text = path.read_text(encoding="utf-8")
+    """只替换一处，替换不到就报错——宁可停下来，不要发出一个版本号没改全的包；保留原有换行符（CRLF）"""
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        text = f.read()
     new, n = re.subn(pattern, repl, text, count=1, flags=re.M)
     if n != 1:
         sys.exit(f"{path.name} 里没找到版本号")
-    path.write_text(new, encoding="utf-8", newline="")
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(new)
 
 
 def bump(v):
@@ -113,14 +113,30 @@ def ffmpeg():
     print(f"ffmpeg 就绪：{out.splitlines()[0]}（{len(list(FFMPEG_DIR.iterdir()))} 个文件，共 {total / 1048576:.0f} MB）")
 
 
+def tauri_cli():
+    """返回本地锁版本安装的 @tauri-apps/cli 可执行路径；缺失时在不含私钥的干净环境里执行 npm ci --ignore-scripts"""
+    exe = ROOT / "node_modules" / ".bin" / ("tauri.cmd" if os.name == "nt" else "tauri")
+    if exe.is_file():
+        return str(exe)
+    if not (ROOT / "package-lock.json").is_file():
+        sys.exit("缺少 package-lock.json，无法安全安装锁版本的 @tauri-apps/cli")
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("TAURI_SIGNING_PRIVATE_KEY")}
+    npm = "npm.cmd" if os.name == "nt" else "npm"
+    run([npm, "ci", "--ignore-scripts"], env=clean_env)
+    if not exe.is_file():
+        sys.exit(f"npm ci 完成后仍找不到 {exe}")
+    return str(exe)
+
+
 def build():
     v = version()
-    env = dict(os.environ)
-    if not env.get("TAURI_SIGNING_PRIVATE_KEY"):
+    # 先从当前进程环境摘除签名私钥，避免传给 git/ffmpeg/npm 等前置子进程，只注入给 tauri build
+    signing_key = os.environ.pop("TAURI_SIGNING_PRIVATE_KEY", "")
+    if not signing_key:
         if not KEY_FILE.is_file():
             sys.exit(f"没有签名私钥：设 TAURI_SIGNING_PRIVATE_KEY，或者放在 {KEY_FILE}")
-        env["TAURI_SIGNING_PRIVATE_KEY"] = KEY_FILE.read_text(encoding="utf-8")
-    env.setdefault("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
+        signing_key = KEY_FILE.read_text(encoding="utf-8")
+    signing_password = os.environ.pop("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
 
     # frontendDist 是整个 ui/，gitignore 挡不住打包：ui/ 里任何没进仓库的文件都会被嵌进 exe（helper2 吃过亏）
     stray = subprocess.run(["git", "ls-files", "--others", "ui"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
@@ -128,10 +144,13 @@ def build():
         sys.exit("ui/ 里有没进仓库的文件，会被打进 exe，先挪走：\n  " + "\n  ".join(stray))
 
     ffmpeg()
-    npx = "npx.cmd" if os.name == "nt" else "npx"
+    cli = tauri_cli()
+    build_env = dict(os.environ)
+    build_env["TAURI_SIGNING_PRIVATE_KEY"] = signing_key
+    build_env["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"] = signing_password
     # tauri.bundle.json 只在打包时加上 ffmpeg 资源，平时编译不用先下 ffmpeg。
     # `--` 后面的参数传给 cargo。--locked：必须用 Cargo.lock 锁住的那套依赖编
-    run([npx, "-y", TAURI_CLI, "build", "--config", "src-tauri/tauri.bundle.json", "--", "--locked"], env=env)
+    run([cli, "build", "--config", "src-tauri/tauri.bundle.json", "--", "--locked"], env=build_env)
 
     nsis = ROOT / "target" / "release" / "bundle" / "nsis"
     setup = nsis / f"dota2-highlight-recorder_{v}_x64-setup.exe"
@@ -167,9 +186,17 @@ def release_files():
 
 
 def release_state(tag):
-    """None = 还没有这个 Release；否则返回它是不是草稿"""
-    r = subprocess.run(["gh", "release", "view", tag, "--json", "isDraft", "-q", ".isDraft"], cwd=ROOT, capture_output=True, text=True)
-    return None if r.returncode != 0 else r.stdout.strip() == "true"
+    """None = 还没有这个 Release；True = 草稿；False = 已发布；网络或鉴权失败直接退出"""
+    r = subprocess.run(
+        ["gh", "release", "view", tag, "--json", "isDraft", "-q", ".isDraft"],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode == 0:
+        return r.stdout.strip() == "true"
+    err = (r.stderr or r.stdout or "").strip()
+    if "release not found" in err.lower():
+        return None
+    sys.exit(f"查询 Release {tag} 状态失败：{err or f'exit {r.returncode}'}")
 
 
 def publish(notes):
@@ -193,29 +220,36 @@ def publish(notes):
 
 def verify(v):
     tag = f"v{v}"
-    tmp = Path(tempfile.mkdtemp())
-    run(["gh", "release", "download", tag, "-D", str(tmp)])
-    want = {p.name: p for p in release_files()}
-    got = {p.name: p for p in tmp.iterdir()}
-    bad = []
-    for name in sorted(want.keys() | got.keys()):
-        local, remote = want.get(name), got.get(name)
-        if remote is None:
-            mark = "**Release 上没有**"
-        elif local is None:
-            mark = "**Release 上多出来的**"
-        elif not local.is_file():
-            mark = "**本地没有，没法核对**"
-        elif sha256(local) != sha256(remote):
-            mark = "**不一致**"
-        else:
-            mark = "一致"
-        print(f"  {name:40} {sha256(remote) if remote else '':64} {mark}")
-        if mark != "一致":
-            bad.append(name)
-    if bad:
-        sys.exit(f"核对没通过：{', '.join(bad)}" + ("（Release 还是草稿，没有对外公开）" if release_state(tag) else ""))
-    if release_state(tag):
+    state = release_state(tag)
+    if state is None:
+        sys.exit(f"找不到 Release {tag}，无法核对或转正")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        run(["gh", "release", "download", tag, "-D", str(tmp)])
+        want = {p.name: p for p in release_files()}
+        got = {p.name: p for p in tmp.iterdir()}
+        bad = []
+        for name in sorted(want.keys() | got.keys()):
+            local, remote = want.get(name), got.get(name)
+            if remote is None:
+                mark = "**Release 上没有**"
+            elif local is None:
+                mark = "**Release 上多出来的**"
+            elif not local.is_file():
+                mark = "**本地没有，没法核对**"
+            elif sha256(local) != sha256(remote):
+                mark = "**不一致**"
+            else:
+                mark = "一致"
+            print(f"  {name:40} {sha256(remote) if remote else '':64} {mark}")
+            if mark != "一致":
+                bad.append(name)
+        if bad:
+            sys.exit(f"核对没通过：{', '.join(bad)}" + ("（Release 还是草稿，没有对外公开）" if state else ""))
+    state = release_state(tag)
+    if state is None:
+        sys.exit(f"核对后查询不到 Release {tag}，转正失败")
+    if state:
         run(["gh", "release", "edit", tag, "--draft=false"])
         print(f"{tag} 已转正")
 

@@ -249,7 +249,7 @@ pub struct MatchRecord {
 pub fn recorded_matches() -> Vec<MatchRecord> {
     // 一个视频都没录成的旧记录（2026-11-20 前也记）跳过
     let runs: Vec<Run> = {
-        let _g = LOCK.lock().unwrap();
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         load().into_iter().filter(Run::has_videos).collect()
     };
     let mut by_match: Vec<(u64, Vec<&Run>)> = Vec::new();
@@ -332,7 +332,7 @@ fn summarize(match_id: u64, runs: &[&Run]) -> MatchRecord {
         }
         p.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
         for c in &mut p.clips {
-            c.in_product = inside.contains(&c.file_name);
+            c.in_product = inside.contains(&(p.player, c.file_name.clone()));
             // 单段文件拼进成品后就删了（2026-11-18 起）：以前停下时留着的单段，重新录拼完后文件没了，
             // 那条旧记录还指着它，会显示成「文件不在了」（2026-11-20）。拼在还在的成品里的，就当没有单段文件
             if c.in_product && c.file.as_ref().is_some_and(|f| !f.exists) {
@@ -382,16 +382,30 @@ fn summarize(match_id: u64, runs: &[&Run]) -> MatchRecord {
     }
 }
 
-/// 拼进了还在的集锦或成品里的片段（`RunClip::file_name`）。2026-11-18 之前的合集里是那次录成的全部片段
-fn in_products(runs: &[&Run]) -> std::collections::HashSet<String> {
+/// 拼进了还在的集锦或成品里的片段（`(player, RunClip::file_name)`）。按玩家区分避免同英雄模式串扰
+fn in_products(runs: &[&Run]) -> std::collections::HashSet<(usize, String)> {
     let mut out = std::collections::HashSet::new();
     for run in runs {
         if run.compilation.as_deref().is_some_and(Path::is_file) {
-            out.extend(run.clips.iter().filter(|c| c.path.is_some()).map(|c| c.file_name.clone()));
+            out.extend(run.clips.iter().filter(|c| c.path.is_some()).map(|c| (run.player, c.file_name.clone())));
         }
         for x in run.products.iter().filter(|x| x.file.is_file()) {
-            out.extend(x.clips.iter().cloned());
+            out.extend(x.clips.iter().map(|name| (run.player, name.clone())));
         }
+    }
+    out
+}
+
+/// 历史记录里登记过的所有视频路径（供 `pathutil::is_tracked_video` 核验访问边界）
+pub fn tracked_files() -> Vec<PathBuf> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for r in load() {
+        if let Some(c) = r.compilation {
+            out.push(c);
+        }
+        out.extend(r.products.into_iter().map(|p| p.file));
+        out.extend(r.clips.into_iter().filter_map(|c| c.path));
     }
     out
 }
@@ -426,26 +440,28 @@ pub fn free_custom_name(out_dir: &Path, base: &str) -> String {
 ///   不然它们没文件、又不在成品里，会显示成「还有 N 个片段没录」；
 /// - 单段：去掉这一段，当它没录过（不算没录完）；
 /// - 一次录制什么都不剩了，这次的记录也去掉。
-fn delete_video_at(history_path: &Path, match_id: u64, player: usize, path: PathBuf) -> Result<(), String> {
-    let mut runs = load_from(history_path)?;
-    if path.is_file() {
-        recycle(std::slice::from_ref(&path))?;
-    }
+fn run_has_path(r: &Run, path: &Path) -> bool {
+    r.compilation.as_deref().is_some_and(|p| crate::pathutil::same_path(p, path))
+        || r.products.iter().any(|x| crate::pathutil::same_path(&x.file, path))
+        || r.clips.iter().any(|c| c.path.as_deref().is_some_and(|p| crate::pathutil::same_path(p, path)))
+}
+
+fn remove_video_record(runs: &mut Vec<Run>, match_id: u64, player: usize, path: &Path) {
     let mine = |r: &Run| r.match_id == match_id && r.player == player;
     let mut orphaned = std::collections::HashSet::new();
     for r in runs.iter_mut().filter(|r| mine(r)) {
-        if r.compilation.as_ref() == Some(&path) {
+        if r.compilation.as_deref().is_some_and(|p| crate::pathutil::same_path(p, path)) {
             r.compilation = None;
             r.compilation_kind = None;
         }
         r.products.retain(|x| {
-            let hit = x.file == path;
+            let hit = crate::pathutil::same_path(&x.file, path);
             if hit {
                 orphaned.extend(x.clips.iter().cloned());
             }
             !hit
         });
-        r.clips.retain(|c| c.path.as_ref() != Some(&path));
+        r.clips.retain(|c| !c.path.as_deref().is_some_and(|p| crate::pathutil::same_path(p, path)));
     }
     let still: std::collections::HashSet<String> =
         runs.iter().filter(|r| mine(r)).flat_map(|r| r.products.iter().flat_map(|x| x.clips.iter().cloned())).collect();
@@ -454,14 +470,51 @@ fn delete_video_at(history_path: &Path, match_id: u64, player: usize, path: Path
         r.clips.retain(|c| c.path.as_deref().is_some_and(Path::is_file) || !orphaned.contains(&c.file_name) || still.contains(&c.file_name));
     }
     runs.retain(|r| !(mine(r) && r.clips.is_empty() && r.products.is_empty() && r.compilation.is_none()));
+}
+
+/// 删一个视频（已录视频卡片上的垃圾桶，2026-11-19 起）：先核对属于该比赛该玩家的记录再移入回收站，最后去掉记录。
+/// 兼容磁盘文件已经不在的失效记录（只清记录）
+#[cfg(test)]
+fn delete_video_at(history_path: &Path, match_id: u64, player: usize, path: PathBuf) -> Result<(), String> {
+    crate::pathutil::reject_unc(&path)?;
+    let mut runs = load_from(history_path)?;
+    if !runs.iter().any(|r| r.match_id == match_id && r.player == player && run_has_path(r, &path)) {
+        return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path.to_string_lossy() })));
+    }
+    if path.is_file() {
+        let clean = crate::pathutil::normalize_existing(&path)?;
+        recycle(std::slice::from_ref(&clean))?;
+    }
+    remove_video_record(&mut runs, match_id, player, &path);
     store_to(history_path, &runs)
 }
 
 #[tauri::command(async)]
 pub fn delete_video(match_id: u64, player: usize, path: PathBuf) -> Result<(), String> {
+    crate::pathutil::reject_unc(&path)?;
     let history_path = self::path().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
+    // 第一段持锁：确认路径确实登记在目标 (match_id, player) 记录里，禁止移入回收站任意文件
+    {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runs = load_from(&history_path)?;
+        if !runs.iter().any(|r| r.match_id == match_id && r.player == player && run_has_path(r, &path)) {
+            return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path.to_string_lossy() })));
+        }
+    }
+    // 释放锁后再调用可能较慢的 SHFileOperationW（双击并发删同一条时，若文件在调用途中已被另一请求移走则忽略）
+    if path.is_file()
+        && let Ok(clean) = crate::pathutil::normalize_existing(&path)
+        && clean.is_file()
+        && let Err(e) = recycle(std::slice::from_ref(&clean))
+        && clean.exists()
+    {
+        return Err(e);
+    }
+    // 第二段持锁：从记录里移除并写盘
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    delete_video_at(&history_path, match_id, player, path)
+    let mut runs = load_from(&history_path)?;
+    remove_video_record(&mut runs, match_id, player, &path);
+    store_to(&history_path, &runs)
 }
 
 /// 把文件移到回收站（不是永久删除）
@@ -473,11 +526,12 @@ pub(crate) fn recycle(files: &[PathBuf]) -> Result<(), String> {
     if files.is_empty() {
         return Ok(());
     }
-    // pFrom 是一串以 \0 分隔、以两个 \0 结尾的完整路径
+    // pFrom 是一串以 \0 分隔、以两个 \0 结尾的完整路径（剥离 \\?\ 逐字前缀，防止 SHFileOperationW 返回 0x7C）
     let mut from: Vec<u16> = Vec::new();
     for f in files {
         let abs = std::path::absolute(f).map_err(|e| e.to_string())?;
-        from.extend(abs.as_os_str().encode_wide());
+        let clean = crate::pathutil::strip_verbatim(&abs);
+        from.extend(clean.as_os_str().encode_wide());
         from.push(0);
     }
     from.push(0);
@@ -499,25 +553,74 @@ fn thumbs_dir() -> Option<PathBuf> {
     std::env::var("LOCALAPPDATA").ok().map(|d| PathBuf::from(d).join(r"dota2-highlight-recorder\thumbs"))
 }
 
+/// 缩略图缓存上限（按修改时间保留最新 300 张，超出则清理最旧）
+const MAX_THUMBS: usize = 300;
+
+fn prune_thumbs(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut items: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().is_none_or(|x| !x.eq_ignore_ascii_case("jpg")) {
+                return None;
+            }
+            let m = e.metadata().ok()?.modified().ok()?;
+            Some((m, p))
+        })
+        .collect();
+    if items.len() <= MAX_THUMBS {
+        return;
+    }
+    items.sort_by_key(|(m, _)| std::cmp::Reverse(*m));
+    for (_, old) in items.into_iter().skip(MAX_THUMBS) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
 /// 视频的缩略图（"已录视频"页用）：从第 4 秒（`at` 给了就从第 `at` 秒；短视频取一半处）取一帧，400 像素宽。
 /// 合集取第 7 秒（片头标题卡和第一场的换场标签都过了），压暗了当封面底图（2026-12-10）。按路径、大小、修改时间、取第几秒缓存，视频重录了就重新取。返回 `data:image/jpeg;base64,…`，页面直接当图片地址用
 #[tauri::command]
 pub async fn video_thumb(path: String, at: Option<f32>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use std::hash::{Hash, Hasher};
-        let video = PathBuf::from(&path);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let video = crate::pathutil::normalize_existing(Path::new(&path))?;
+        if !video.is_file() || !video.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+            return Err(crate::uierr::with("err.notMp4", serde_json::json!({ "path": path })));
+        }
+        if !crate::pathutil::is_tracked_video(&video) {
+            return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })));
+        }
         let meta = std::fs::metadata(&video).map_err(|_| crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })))?;
+        let raw_at = at.filter(|v| v.is_finite()).map(|v| v.max(0.0));
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&path, meta.len(), meta.modified().ok(), at.map(f32::to_bits)).hash(&mut h);
+        (&video, meta.len(), meta.modified().ok(), raw_at.map(f32::to_bits)).hash(&mut h);
+        let hash = h.finish();
         let dir = thumbs_dir().ok_or_else(|| crate::uierr::key("err.noAppData"))?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let jpg = dir.join(format!("{:016x}.jpg", h.finish()));
+        let jpg = dir.join(format!("{hash:016x}.jpg"));
         if !jpg.is_file() {
-            let settings = crate::settings::get_settings();
+            let settings = crate::settings::current();
             let given = settings.ffmpeg.trim();
             let ff = media::ffmpeg::Ffmpeg::locate((!given.is_empty()).then(|| Path::new(given))).map_err(|e| format!("{e:#}"))?;
             let secs = media::mp4_duration(&video).unwrap_or(8.0) as f32;
-            ff.thumbnail(&video, at.unwrap_or(4.0).min(secs / 2.0), 400, &jpg).map_err(|e| format!("{e:#}"))?;
+            let seek = raw_at.unwrap_or(4.0).clamp(0.0, (secs / 2.0).max(0.0));
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!("{hash:016x}.{}.{seq}.tmp.jpg", std::process::id()));
+            let thumb_res = ff.thumbnail(&video, seek, 400, &tmp).map_err(|e| format!("{e:#}"));
+            if let Err(e) = thumb_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if std::fs::rename(&tmp, &jpg).is_err() {
+                // 并发线程刚写完目标文件时删掉自己的临时文件，直接读目标文件
+                let _ = std::fs::remove_file(&tmp);
+            } else {
+                prune_thumbs(&dir);
+            }
         }
         let bytes = std::fs::read(&jpg).map_err(|e| e.to_string())?;
         Ok(format!("data:image/jpeg;base64,{}", base64(&bytes)))
@@ -540,13 +643,21 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// 用系统默认的程序打开文件（播放器窗口里的「用系统播放器打开」）
-#[tauri::command]
+/// 用系统默认的程序打开已录视频（播放器窗口里的「用系统播放器打开」）：
+/// 仅允许打开位于输出目录或已记录在历史/合集中的本地 `.mp4` 文件，并通过 ShellExecuteW 防止任意可执行文件启动
+#[tauri::command(async)]
 pub fn open_file(path: String) -> Result<(), String> {
-    if !Path::new(&path).is_file() {
+    let clean = crate::pathutil::normalize_existing(Path::new(&path))?;
+    if !clean.is_file() {
         return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })));
     }
-    std::process::Command::new("explorer").arg(&path).spawn().map(drop).map_err(|e| e.to_string())
+    if !clean.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+        return Err(crate::uierr::with("err.notMp4", serde_json::json!({ "path": path })));
+    }
+    if !crate::pathutil::is_tracked_video(&clean) {
+        return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })));
+    }
+    crate::pathutil::shell_open(&clean)
 }
 
 #[cfg(test)]
@@ -653,6 +764,23 @@ mod tests {
         // 删掉的号空出来，下次用它
         std::fs::remove_file(dir.join(format!("{base}.mp4"))).unwrap();
         assert_eq!(free_custom_name(&dir, base), base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_video_rejects_untracked_and_unc_paths() {
+        let dir = std::env::temp_dir().join(format!("d2hr-history-untracked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("history.json");
+        let innocent = dir.join("innocent.txt");
+        std::fs::write(&innocent, b"keep me").unwrap();
+        store_to(&p, &[run(0, vec![clip("a", Some("tracked.mp4"))], vec![])]).unwrap();
+
+        // 未登记的文件必须被拒绝，且磁盘文件完好无损
+        assert!(delete_video_at(&p, 7, 0, innocent.clone()).is_err());
+        assert!(innocent.is_file());
+        // UNC 路径必须被拒绝
+        assert!(delete_video_at(&p, 7, 0, PathBuf::from(r"\\evil\share\a.mp4")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

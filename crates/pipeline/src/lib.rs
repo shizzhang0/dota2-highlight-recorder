@@ -12,7 +12,6 @@
 pub mod applog;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -180,13 +179,27 @@ fn line(text: &str) {
     applog::write("录制", text);
 }
 
+struct BlockedWatchGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for BlockedWatchGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 impl Logged<'_> {
     /// 用户的操作随时可能被拦下（流程不发事件），单开一个线程盯着，把拦下的时间点记下来，排查"录到的画面被动过"用。
-    /// 返回的标记设成 true 时线程退出
-    fn watch_blocked(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    /// 返回 RAII 守卫，离开作用域（包括 panic）时一定等待线程退出，不串入下一次录制
+    fn watch_blocked(&self) -> BlockedWatchGuard {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let mut was = game::input_guard::blocked();
             while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
                 let now = game::input_guard::blocked();
@@ -197,7 +210,7 @@ impl Logged<'_> {
                 std::thread::sleep(Duration::from_millis(200));
             }
         });
-        stop
+        BlockedWatchGuard { stop, handle: Some(handle) }
     }
 
     /// 这个事件要不要记：进度每段每 `PROGRESS_LOG_EVERY` 记一次，别的都记
@@ -376,9 +389,9 @@ fn quit_until_gone(host: &dyn Host, timeout: Duration) -> bool {
                 Instant::now()
             });
             if !ended && since.elapsed() >= HUNG_END_AFTER {
-                ended = true;
                 match game::window::end_process(w) {
                     Ok(pid) => {
+                        ended = true;
                         line(&format!("游戏卡死 {} 秒，让它退出也不理，结束了它（进程 {pid}）", since.elapsed().as_secs()));
                         host.event(Event::EndedHungGame);
                     }
@@ -402,9 +415,17 @@ fn restart_needed(host: &dyn Host, ask: Ask) -> Result<()> {
     wait_dota_gone(Duration::from_secs(60))
 }
 
-/// 游戏客户区现在多大
+/// 游戏客户区现在多大（最小化或宽高非正时返回 None，避免把 0×0 误当成当前分辨率）
 fn client_size() -> Option<(u32, u32)> {
-    Ui::attach().ok().map(|u| (u.width as u32, u.height as u32))
+    let w = game::window::dota_window().ok()?;
+    if game::window::is_minimized(w) {
+        return None;
+    }
+    let u = Ui::attach().ok()?;
+    if u.width <= 0 || u.height <= 0 {
+        return None;
+    }
+    Some((u.width as u32, u.height as u32))
 }
 
 /// 准备好游戏：GSI 配置、带 netcon 启动（必要时先请用户退出普通模式的游戏）、连上控制台。
@@ -418,10 +439,12 @@ fn prepare(
     o: &Options,
     diag: &Path,
     size_restore: &mut Option<(u32, Option<(u32, u32)>)>,
+    gsi_installed: &mut bool,
 ) -> Result<(Netcon, gsi::Listener, Option<game::input_guard::Guard>)> {
-    gsi::check_port(o.gsi_port).context(Fail::GameStart)?;
-    let changed = gsi::install(o.gsi_port).context(Fail::GameStart)?;
+    // 先绑定监听端口，再写 GSI 配置：消除 check_port 到 listen 之间的 TOCTOU，端口被占用时也不动磁盘上的配置
     let rx = gsi::listen(o.gsi_port).context(Fail::GameStart)?;
+    let changed = gsi::install(o.gsi_port).context(Fail::GameStart)?;
+    *gsi_installed = true;
 
     if dota_running() && !game::launch::netcon_ready(NETCON_PORT) {
         host.event(Event::WaitingForDotaToQuit);
@@ -441,18 +464,31 @@ fn prepare(
                     text: "游戏开着，但没读到我们的 GSI 配置（配置只在游戏启动时读）。现在让游戏退出，再重新启动？".into(),
                 },
             )?;
-        } else if let (Some(want), Some(now)) = (o.resolution, client_size())
-            && want != now
-        {
-            let (now, want) = (format!("{}×{}", now.0, now.1), format!("{}×{}", want.0, want.1));
-            restart_needed(
-                host,
-                Ask {
-                    key: "confirm.restartSize",
-                    text: format!("游戏窗口现在是 {now}，要录 {want} 得重新启动游戏。现在让游戏退出，再重新启动？"),
-                    params: serde_json::json!({ "now": now, "want": want }),
-                },
-            )?;
+        } else if let Some(want) = o.resolution {
+            // 若游戏窗口当前处于最小化，先不抢焦恢复并短暂等待真实客户区尺寸，避免 0×0 触发误重启提示
+            if let Ok(w) = game::window::dota_window()
+                && game::window::is_minimized(w)
+            {
+                game::window::restore(w);
+                let t0 = Instant::now();
+                while client_size().is_none() && t0.elapsed() < Duration::from_secs(2) {
+                    cancel::check()?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if let Some(now) = client_size()
+                && want != now
+            {
+                let (now, want) = (format!("{}×{}", now.0, now.1), format!("{}×{}", want.0, want.1));
+                restart_needed(
+                    host,
+                    Ask {
+                        key: "confirm.restartSize",
+                        text: format!("游戏窗口现在是 {now}，要录 {want} 得重新启动游戏。现在让游戏退出，再重新启动？"),
+                        params: serde_json::json!({ "now": now, "want": want }),
+                    },
+                )?;
+            }
         }
     }
     let mut guard = None;
@@ -500,10 +536,13 @@ pub fn prepare_plain(host: &dyn Host, gsi_port: u16, diag: &Path) -> Result<(Net
         return_focus: false,
     };
     let mut size_restore = None;
-    match prepare(host, &o, diag, &mut size_restore) {
+    let mut gsi_installed = false;
+    match prepare(host, &o, diag, &mut size_restore, &mut gsi_installed) {
         Ok((con, rx, _)) => Ok((con, rx)),
         Err(e) => {
-            let _ = gsi::remove();
+            if gsi_installed {
+                let _ = gsi::remove();
+            }
             Err(e)
         }
     }
@@ -626,7 +665,7 @@ pub fn run_jobs(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options) -> Repo
     let origin = game::ui::foreground();
     let mut done = Done::default();
     let error = run_inner(&log, jobs, ff, o, &mut done).err();
-    blocked_watch.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(blocked_watch);
     if o.return_focus {
         let back = game::ui::bring_to_front(origin);
         line(&format!("切回开始时的前台窗口：{}", if back { "成功" } else { "没切成" }));
@@ -679,7 +718,10 @@ fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut
     }
     let teams = jobs
         .iter()
-        .map(|j| Team::from_id(j.replay.players[j.player].team).context("玩家阵营不是天辉也不是夜魇"))
+        .map(|j| {
+            let p = j.replay.players.get(j.player).with_context(|| format!("玩家序号 {} 超出范围", j.player))?;
+            Team::from_id(p.team).context("玩家阵营不是天辉也不是夜魇")
+        })
         .collect::<Result<Vec<_>>>()?;
     let tmp = o.out.join("tmp");
     let diag = o.out.join("diag");
@@ -698,12 +740,15 @@ fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut
     movie::clean_leftovers(MOVIE_PREFIX);
 
     let mut size_restore = None;
+    let mut gsi_installed = false;
     // 拦截输入从游戏窗口出现一直开到录完、恢复设置、让游戏退出之后才卸掉（做成品之前）
-    let (con, rx, guard) = match prepare(host, o, &diag, &mut size_restore) {
+    let (con, rx, guard) = match prepare(host, o, &diag, &mut size_restore, &mut gsi_installed) {
         Ok(v) => v,
         Err(e) => {
-            // 还没开始改设置，只要删掉刚写的 GSI 配置
-            let _ = gsi::remove();
+            // 仅在确实写入过 GSI 配置后才清理，避免 listen 失败时误删已有配置
+            if gsi_installed {
+                let _ = gsi::remove();
+            }
             // 已经带 -w -h 启动了游戏：留着的话，它退出时会把这个大小写进显示设置，要让它退出、再改回原来的大小。
             // 2026-11-10 实测：启动中点了停止，游戏留着，之后它退出时写进了 1920×1080，下一轮还把它当成了"原来的大小"
             if let Some((account, original_size)) = size_restore {
@@ -728,7 +773,8 @@ fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut
         done.game_quit = quit_and_restore(host, Some(account), original_size, Duration::from_secs(60));
     } else if o.quit && result.is_ok() {
         let _ = s.con().send("quit");
-        done.game_quit = true;
+        // 等待并必要时重试 quit，避免刚发完就关闭 socket 导致游戏漏掉退出命令
+        done.game_quit = quit_until_gone(host, Duration::from_secs(60));
     } else if let Ok(w) = game::window::dota_window() {
         game::window::restore(w);
     }
@@ -756,14 +802,19 @@ fn run_inner(host: &dyn Host, jobs: &[Job], ff: &Ffmpeg, o: &Options, done: &mut
     if !done.failed.is_empty() {
         return Ok(());
     }
-    make_outputs(host, ff, codec, o, &parts, done).context(Fail::Encode)
+    make_outputs(host, ff, codec, o, &parts, done).map_err(|e| map_encode_error(e, cancel::reason().is_some()))
+}
+
+/// 编码/合成阶段错误归类：手动停止时保留原错误，避免前端误判为「视频编码出错」
+fn map_encode_error(e: anyhow::Error, cancelled: bool) -> anyhow::Error {
+    if cancelled { e } else { e.context(Fail::Encode) }
 }
 
 /// 录制时共用的东西
 struct Rec<'a> {
     host: &'a dyn Host,
     r: &'a Replay,
-    rx: &'a Receiver<Value>,
+    rx: &'a gsi::Receiver,
     ff: &'a Ffmpeg,
     codec: Codec,
     player: usize,
@@ -794,7 +845,7 @@ fn record_all(
     ff: &Ffmpeg,
     o: &Options,
     s: &mut Session,
-    rx: &Receiver<Value>,
+    rx: &gsi::Receiver,
     tmp: &Path,
     done: &mut Done,
 ) -> Result<(Vec<PathBuf>, Codec)> {
@@ -842,6 +893,11 @@ fn record_all(
         let (reason, fail) = (format!("{e:#}"), fail_kind(&e));
         host.event(Event::MatchFailed { n: k + 1, match_id: job.replay.match_id, reason: reason.clone(), fail });
         done.failed.push(JobFailed { job: k, error: reason, kind: fail });
+        // 游戏本身已经崩溃/关闭时，不再空转尝试后续场次
+        if game::window::dota_window().is_err() {
+            result = Err(e.context("游戏已关闭，终止后续场次"));
+            break;
+        }
     }
     if rec.wall_secs > 0.0 {
         done.speed = Some(rec.game_secs / rec.wall_secs);
@@ -887,13 +943,22 @@ fn record_job<'a>(
         rec.host.event(Event::ClipStarted { n: first_n + i + 1, total: rec.total, index: sel.index, name: name.clone() });
         let mut parts = Vec::new();
         for span in &clip.spans {
-            parts.push(record_span(rec, s, span.start, span.end)?);
+            match record_span(rec, s, span.start, span.end) {
+                Ok(part) => parts.push(part),
+                Err(e) => {
+                    for p in &parts {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(e);
+                }
+            }
         }
         let dest = o.out.join(format!("{name}.mp4"));
-        rec.ff.concat(&parts, &dest)?;
+        let res = rec.ff.concat(&parts, &dest);
         for p in &parts {
             let _ = std::fs::remove_file(p);
         }
+        res?;
         rec.host.event(Event::ClipDone { index: sel.index, path: dest.clone(), secs: media::mp4_duration(&dest)? });
         done.files.push(dest.clone());
         done.completed.push(sel.index);
@@ -914,13 +979,14 @@ fn make_outputs(host: &dyn Host, ff: &Ffmpeg, codec: Codec, o: &Options, parts: 
         for (k, out) in o.outputs.iter().enumerate() {
             let files: Vec<(PathBuf, Option<(f32, f32)>)> =
                 out.parts.iter().map(|p| parts.get(p.index).map(|f| (f.clone(), p.range)).context("成品用到的片段没录成")).collect::<Result<_>>()?;
+            let first = files.first().context("成品没有输入片段")?;
             // 生成视频这一步也能停止（2026-12-07 起）：停了就一个成品都不留，录好的单段留着
             cancel::check()?;
             let n = k + 1;
             host.event(Event::Compiling { n, total: o.outputs.len(), name: out.name.clone() });
             let tmp = o.out.join(format!("{}.making.mp4", out.name));
             made.push((k, tmp.clone(), o.out.join(format!("{}.mp4", out.name))));
-            let layer = out.intro.as_ref().and_then(|card| intro_layer(ff, card, &files[0].0, &intro_dir));
+            let layer = out.intro.as_ref().and_then(|card| intro_layer(ff, card, &first.0, &intro_dir));
             let layers: Vec<media::intro::Layer> =
                 layer.iter().map(|png| media::intro::Layer { png, part: 0, hide_at: media::intro::HIDE_AT }).collect();
             let mut progress = |secs: f64, total: f64| {
@@ -944,10 +1010,25 @@ fn make_outputs(host: &dyn Host, ff: &Ffmpeg, codec: Codec, o: &Options, parts: 
         }
         return Err(e);
     }
+    let mut rename_err = None;
     for (k, tmp, dest) in made {
-        std::fs::rename(&tmp, &dest).with_context(|| format!("改名成 {} 失败", dest.display()))?;
-        host.event(Event::CompilationDone { path: dest.clone(), secs: media::mp4_duration(&dest)? });
-        done.products.push((k, dest));
+        if rename_err.is_some() {
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        match std::fs::rename(&tmp, &dest).with_context(|| format!("改名成 {} 失败", dest.display())) {
+            Ok(()) => {
+                host.event(Event::CompilationDone { path: dest.clone(), secs: media::mp4_duration(&dest)? });
+                done.products.push((k, dest));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                rename_err = Some(e);
+            }
+        }
+    }
+    if let Some(e) = rename_err {
+        return Err(e);
     }
     if !o.keep_parts && !o.outputs.is_empty() {
         for p in parts {
@@ -1035,16 +1116,19 @@ fn compilation_inner(host: &dyn Host, ff: &Ffmpeg, files: &[PathBuf], c: &Compil
             (None, Some(_)) => line("背景音乐：试的几首都读不出声音，合集不加音乐"),
             (None, None) => {}
         }
-        std::fs::rename(&tmp, &dest).with_context(|| format!("改名成 {} 失败", dest.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &dest).with_context(|| format!("改名成 {} 失败", dest.display())) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         host.event(Event::CompilationDone { path: dest.clone(), secs: media::mp4_duration(&dest)? });
         Ok(dest)
     })();
     let _ = std::fs::remove_dir_all(&work);
-    result.context(Fail::Encode)
+    result.map_err(|e| map_encode_error(e, cancel::reason().is_some()))
 }
 
 /// 加载录像，等到能跳转为止。重新加载会把镜头重置成自由视角
-fn load_replay(host: &dyn Host, r: &Replay, s: &mut Session, rx: &Receiver<Value>) -> Result<()> {
+fn load_replay(host: &dyn Host, r: &Replay, s: &mut Session, rx: &gsi::Receiver) -> Result<()> {
     spectator::show_player_names(s)?;
     spectator::hide_net_info(s)?;
     s.con().send(&format!("playdemo replays/{}", r.match_id))?;
@@ -1071,7 +1155,7 @@ fn setup_view(rec: &Rec, s: &mut Session) -> Result<()> {
     game::input_guard::retarget();
     game::window::restore(dota);
     game::ui::bring_to_front(dota.0 as isize);
-    wait_window_settled(rec.size);
+    wait_window_settled(rec.size)?;
     spectator::console_setup(s, rec.player, rec.camera, rec.team)?;
     std::thread::sleep(Duration::from_secs(2));
     window_state(rec, "设好画面后");
@@ -1089,21 +1173,23 @@ fn window_state(rec: &Rec, at: &str) {
     }
 }
 
-/// 等游戏窗口大小稳定（1 秒内不变；给了 `want` 的话还要等于它），最多等 15 秒
-fn wait_window_settled(want: Option<(u32, u32)>) {
+/// 等游戏窗口大小稳定（1 秒内不变；给了 `want` 的话还要等于它），最多等 15 秒；期间响应取消
+fn wait_window_settled(want: Option<(u32, u32)>) -> Result<()> {
     let started = Instant::now();
     let mut last = None;
     let mut since = Instant::now();
     while started.elapsed() < Duration::from_secs(15) {
+        cancel::check()?;
         let now = client_size();
         if now != last {
             last = now;
             since = Instant::now();
         } else if now.is_some() && want.is_none_or(|w| now == Some(w)) && since.elapsed() >= Duration::from_secs(1) {
-            return;
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+    Ok(())
 }
 
 /// 跳到游戏时钟 `at` 并暂停，重新追踪玩家：跳转会取消选中英雄，底部技能栏、装备栏就空了，
@@ -1166,6 +1252,9 @@ fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf
         let started = Instant::now();
         // 正常是实时的 0.5–0.8 倍；按 0.1 倍算还没录完就当卡住了（按实际应录帧数算，含比赛暂停）
         let timeout = Duration::from_secs_f32((expected as f32 / FPS as f32) / 0.1 + 60.0);
+        // 连续 30 秒不出新帧或游戏窗口消失就立刻判卡住/崩溃，避免白等几分钟
+        let mut last_frame_at = Instant::now();
+        let mut last_alive_check = Instant::now();
         let mut reported = Instant::now();
         let mut enc: Option<Encoder> = None;
         let mut dark = Vec::new();
@@ -1173,12 +1262,22 @@ fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf
             // 点了停止：这一段不要了
             cancel::check()?;
             let Some(frame) = movie.take()? else {
+                if last_alive_check.elapsed() >= Duration::from_secs(2) {
+                    last_alive_check = Instant::now();
+                    if game::window::dota_window().is_err() {
+                        return Err(anyhow!("录制中途游戏窗口消失（游戏崩溃了？）").context(Fail::GameStuck));
+                    }
+                }
+                if last_frame_at.elapsed() > Duration::from_secs(30) {
+                    return Err(anyhow!("连续 30 秒没有新画面（已录 {}/{expected} 帧），游戏卡住了？", movie.taken()).context(Fail::GameStuck));
+                }
                 if started.elapsed() > timeout {
                     return Err(anyhow!("等了 {timeout:?} 只录了 {} 帧（共 {expected} 帧），游戏卡住了？", movie.taken()).context(Fail::GameStuck));
                 }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             };
+            last_frame_at = Instant::now();
             let n = movie.taken() - 1;
             if n < skip {
                 continue;
@@ -1207,12 +1306,17 @@ fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf
         let wall = started.elapsed().as_secs_f32();
         movie.end(s.con())?;
         s.con().send("demo_pause")?;
-        // 数够了之后、endmovie 之前多出的帧不要
-        while movie.take()?.is_some() {}
+        // 尾部多出的帧由下面 movie.remove() 直接清理，不再读入内存
         enc.context("一帧都没录到").context(Fail::GameStuck)?.finish().context(Fail::Encode)?;
         let part = rec.tmp.join(format!("{prefix}_av.mp4"));
         rec.ff.mux_audio(&video, &movie.wav(), skip as f32 / FPS as f32, &part).context(Fail::Encode)?;
-        let secs = media::mp4_duration(&part)?;
+        let secs = match media::mp4_duration(&part) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+        };
         // 按实际应录帧数核对：片段里若有游戏暂停，`t1 - t0` 包含暂停 tick，成片会比游戏时钟 `end - from` 长
         let planned = keep as f64 / FPS as f64;
         if (secs - planned).abs() > DURATION_TOLERANCE {
@@ -1236,4 +1340,31 @@ fn capture(rec: &mut Rec, s: &mut Session, from: f32, to: f32) -> Result<PathBuf
     movie.remove();
     let _ = std::fs::remove_file(&video);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fail_kind_extracts_tagged_variant_and_defaults_to_none() {
+        let err = anyhow::anyhow!("disk full").context(Fail::Disk);
+        assert_eq!(fail_kind(&err), Some("disk"));
+
+        let nested = anyhow::anyhow!("codec failed").context(Fail::Encode).context("outer");
+        assert_eq!(fail_kind(&nested), Some("encode"));
+
+        let plain = anyhow::anyhow!("unexpected failure");
+        assert_eq!(fail_kind(&plain), None);
+    }
+
+    #[test]
+    fn map_encode_error_preserves_cancellation_without_fail_encode() {
+        let raw = anyhow::anyhow!("cancelled by user");
+        let cancelled = map_encode_error(raw, true);
+        assert_eq!(fail_kind(&cancelled), None);
+
+        let failed = map_encode_error(anyhow::anyhow!("ffmpeg exit 1"), false);
+        assert_eq!(fail_kind(&failed), Some("encode"));
+    }
 }

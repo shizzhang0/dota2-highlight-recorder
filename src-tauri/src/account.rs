@@ -14,9 +14,10 @@ use serde::Serialize;
 /// 用户在本地录像页选的账号；None = 跟着默认
 static CHOSEN: Mutex<Option<u32>> = Mutex::new(None);
 
-/// 现在算"我"的账号
+/// 现在算"我"的账号（先释放锁再做磁盘/注册表扫描，避免跨 I/O 持锁）
 pub fn me() -> Option<u32> {
-    CHOSEN.lock().unwrap().or_else(default_me)
+    let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
+    chosen.or_else(default_me)
 }
 
 fn default_me() -> Option<u32> {
@@ -65,12 +66,13 @@ pub fn accounts() -> Accounts {
 }
 
 /// 切换"我"。选的正好是默认那个就回到跟着默认
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_account(id: u32) -> Result<(), String> {
     if !game::steam::dota_accounts().iter().any(|(a, _)| *a == id) {
         return Err(crate::uierr::with("err.noAccount", serde_json::json!({ "id": id })));
     }
-    *CHOSEN.lock().unwrap() = (default_me() != Some(id)).then_some(id);
+    let next = (default_me() != Some(id)).then_some(id);
+    *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(())
 }
 

@@ -21,6 +21,7 @@ use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
     VK_RWIN, VK_SHIFT, VK_TAB,
@@ -42,8 +43,8 @@ static DOTA: AtomicIsize = AtomicIsize::new(0);
 static BLOCKED: AtomicU64 = AtomicU64::new(0);
 /// 哪些键的按下被拦了：它们的松开也要拦
 static KEYS_HELD: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
-/// 哪些鼠标键的按下被拦了：左、右、中、侧键
-static BUTTONS_HELD: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+/// 哪些鼠标键的按下被拦了：左、右、中、X1、X2
+static BUTTONS_HELD: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
 /// 开始拦截以来拦下了多少次操作（界面、日志用来告诉用户"你的操作被拦下了，不影响录制"）
 pub fn blocked() -> u64 {
@@ -98,7 +99,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             WM_LBUTTONDOWN | WM_LBUTTONUP => Some(0),
             WM_RBUTTONDOWN | WM_RBUTTONUP => Some(1),
             WM_MBUTTONDOWN | WM_MBUTTONUP => Some(2),
-            WM_XBUTTONDOWN | WM_XBUTTONUP => Some(3),
+            WM_XBUTTONDOWN | WM_XBUTTONUP => match (info.mouseData >> 16) as u16 {
+                1 => Some(3),
+                2 => Some(4),
+                _ => None,
+            },
             _ => None,
         };
         let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
@@ -152,6 +157,9 @@ pub fn start() -> Result<Guard> {
     KEYS_HELD.iter().chain(&BUTTONS_HELD).for_each(|k| k.store(false, Ordering::SeqCst));
     let (tx, rx) = mpsc::channel();
     let thread = std::thread::spawn(move || unsafe {
+        // WH_MOUSE_LL 的 MSLLHOOKSTRUCT.pt 恒为物理坐标；本线程设为 Per-Monitor V2 感知后，
+        // WindowFromPoint(info.pt) 才能在高 DPI 缩放屏幕下命中正确窗口
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut msg = MSG::default();
         // 先强制创建本线程的消息队列，再通知调用方；否则调用方在进入 GetMessageW 之前就 drop Guard 时，
         // PostThreadMessageW(WM_QUIT) 会失败，导致 GetMessageW 和 join 永久死锁

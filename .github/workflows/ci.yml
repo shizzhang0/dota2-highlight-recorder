@@ -25,24 +25,39 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # ui/js 下是原生 ES 模块但扩展名是 .js，node --check 只把 .mjs 当模块，复制一份再查
-      - name: 前端语法检查
+      # ui/js 下是原生 ES 模块但扩展名是 .js，node --check 只把 .mjs 当模块，复制到 RUNNER_TEMP 再查，避免污染工作树
+      - name: 前端语法与多语言词条检查
         shell: bash
         run: |
-          mkdir -p .syntax-check
-          for f in ui/js/*.js; do cp "$f" ".syntax-check/$(basename "${f%.js}").mjs"; done
+          check_dir="${RUNNER_TEMP}/syntax-check"
+          rm -rf "$check_dir"
+          mkdir -p "$check_dir"
+          for f in ui/js/*.js; do cp "$f" "$check_dir/$(basename "${f%.js}").mjs"; done
           fail=0
-          for f in .syntax-check/*.mjs; do node --check "$f" || fail=1; done
-          for f in ui/lang/*.json; do node -e "JSON.parse(require('fs').readFileSync('$f','utf8'))" || fail=1; done
+          for f in "$check_dir"/*.mjs; do node --check "$f" || fail=1; done
+          for f in ui/lang/*.json; do node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" "$f" || fail=1; done
+          node -e '
+            const fs = require("fs");
+            const en = JSON.parse(fs.readFileSync("ui/lang/en.json", "utf8"));
+            const zh = JSON.parse(fs.readFileSync("ui/lang/zh-CN.json", "utf8"));
+            const ph = (s) => [...new Set([...String(s).matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]))].sort().join(",");
+            let bad = 0;
+            for (const k of new Set([...Object.keys(en), ...Object.keys(zh)])) {
+              if (!(k in en)) { console.error("en.json missing:", k); bad = 1; }
+              else if (!(k in zh)) { console.error("zh-CN.json missing:", k); bad = 1; }
+              else if (ph(en[k]) !== ph(zh[k])) { console.error("placeholder mismatch:", k, ph(en[k]), "!==", ph(zh[k])); bad = 1; }
+            }
+            process.exit(bad);
+          ' || fail=1
           exit $fail
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # --locked：Cargo.lock 和 Cargo.toml 对不上就失败，不在 CI 里悄悄解析出一套新版本
       - name: Lint

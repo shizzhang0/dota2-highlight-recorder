@@ -4,24 +4,16 @@
 //! 这里负责**装**：Tauri 的 updater 插件读 Release 里的 `latest.json`，下载安装包、验签、静默安装，装完程序自己重启。
 //!
 //! **只对安装版生效**：插件装的是 NSIS 安装包。看 exe 旁边有没有 NSIS 写的 `uninstall.exe`，没有就当成
-//! 直接编译出来跑的，前端只给「打开下载页」。**录制中不装**：装新版会结束程序，游戏设置来不及恢复。
-
-use std::sync::atomic::{AtomicBool, Ordering};
+//! 直接编译出来跑的，前端只给「打开下载页」。**录制中不装**：与录制共享单一原子活动状态机，绝不同时进行。
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 
-static UPDATING: AtomicBool = AtomicBool::new(false);
-
-pub fn is_updating() -> bool {
-    UPDATING.load(Ordering::SeqCst)
-}
-
 struct UpdatingGuard;
 impl Drop for UpdatingGuard {
     fn drop(&mut self) {
-        UPDATING.store(false, Ordering::SeqCst);
+        crate::record::end_update();
     }
 }
 
@@ -69,13 +61,8 @@ async fn install(app: AppHandle) -> Result<(), String> {
     if !app_installed() {
         return Err("portable".into());
     }
-    if UPDATING.swap(true, Ordering::SeqCst) {
-        return Err("updating".into());
-    }
+    crate::record::try_begin_update().map_err(str::to_owned)?;
     let _guard = UpdatingGuard;
-    if crate::record::is_recording() {
-        return Err("recording".into());
-    }
     let update = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
     let Some(update) = update else {
         return Err("none".into());
@@ -89,7 +76,10 @@ async fn install(app: AppHandle) -> Result<(), String> {
                 downloaded += chunk as u64;
                 let _ = app2.emit("update-progress", Progress { downloaded, total });
             },
-            || {},
+            || {
+                // 安装包下载完毕即将移交 NSIS 安装器：放行主窗口关闭，避免拦截 NSIS 结束旧进程
+                crate::record::mark_update_installing();
+            },
         )
         .await
         .map_err(|e| e.to_string())?;

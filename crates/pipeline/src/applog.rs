@@ -10,22 +10,26 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// 一份日志的上限，超过就轮换
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// 轮转 rename 失败时的退避时长，避免文件被占用时每条日志都反复关文件重开
+const ROTATE_BACKOFF: Duration = Duration::from_secs(60);
 const NAME: &str = "d2hr.log";
 const OLD_NAME: &str = "d2hr.old.log";
 
 struct Log {
     dir: PathBuf,
     file: Option<File>,
+    rotate_retry_at: Option<Instant>,
 }
 
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
 
 /// 日志写到这个目录（应用启动时调一次）
 pub fn init(dir: PathBuf) {
-    *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Log { dir, file: None });
+    *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Log { dir, file: None, rotate_retry_at: None });
 }
 
 /// 记一行。`kind` 是类别（录制 / 播放 / 应用 / 界面）。写不进去就算了，不影响正事
@@ -33,9 +37,14 @@ pub fn write(kind: &str, text: &str) {
     let mut guard = LOG.lock().unwrap_or_else(|e| e.into_inner());
     let Some(log) = guard.as_mut() else { return };
     let line = format!("{}  {kind}  {}\n", now(), text.replace("\r\n", " | ").replace(['\n', '\r'], " | "));
-    if log.file.as_ref().and_then(|f| f.metadata().ok()).is_some_and(|m| m.len() >= MAX_BYTES) {
+    let can_rotate = log.rotate_retry_at.is_none_or(|t| Instant::now() >= t);
+    if can_rotate && log.file.as_ref().and_then(|f| f.metadata().ok()).is_some_and(|m| m.len() >= MAX_BYTES) {
         log.file = None;
-        let _ = std::fs::rename(log.dir.join(NAME), log.dir.join(OLD_NAME));
+        if std::fs::rename(log.dir.join(NAME), log.dir.join(OLD_NAME)).is_err() {
+            log.rotate_retry_at = Some(Instant::now() + ROTATE_BACKOFF);
+        } else {
+            log.rotate_retry_at = None;
+        }
     }
     if log.file.is_none() {
         let _ = std::fs::create_dir_all(&log.dir);

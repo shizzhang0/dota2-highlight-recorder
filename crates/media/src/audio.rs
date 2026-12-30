@@ -101,16 +101,20 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    // 子文件夹最多往下 3 层、最多 5000 个文件：防止误选了整个盘
+    // 子文件夹最多往下 3 层、最多 5000 个文件：防止误选了整个盘；用 file_type 避免跟随符号链接/目录联接死循环
     if depth > 3 || out.len() >= 5000 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
+        if out.len() >= 5000 {
+            break;
+        }
+        let Ok(ft) = e.file_type() else { continue };
         let p = e.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             collect(&p, depth + 1, out);
-        } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXTENSIONS.iter().any(|e| x.eq_ignore_ascii_case(e))) {
+        } else if ft.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXTENSIONS.iter().any(|e| x.eq_ignore_ascii_case(e))) {
             out.push(p);
         }
     }
@@ -123,6 +127,9 @@ fn seed() -> u64 {
 
 /// 洗牌（xorshift 取随机数）。不用加依赖，够用：只是挑歌
 fn shuffle<T>(v: &mut [T], mut s: u64) {
+    if s == 0 {
+        s = 0x9E37_79B9_7F4A_7C15;
+    }
     for i in (1..v.len()).rev() {
         s ^= s << 13;
         s ^= s >> 7;
@@ -220,6 +227,10 @@ mod tests {
         s.sort();
         assert_eq!(s, (0..50).collect::<Vec<_>>());
         assert_ne!(v, s);
+        // 零种子不会陷入 xorshift 不动点
+        let mut v0: Vec<u32> = (0..50).collect();
+        shuffle(&mut v0, 0);
+        assert_ne!(v0, (0..50).collect::<Vec<_>>());
     }
 
     #[test]

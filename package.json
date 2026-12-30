@@ -1,0 +1,7 @@
+{
+  "name": "dota2-highlight-recorder",
+  "private": true,
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.4"
+  }
+}

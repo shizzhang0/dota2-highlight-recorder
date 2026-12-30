@@ -17,18 +17,80 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write     # 建 Release、上传文件
+  contents: read
 
 jobs:
-  release:
+  build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # checkout 拿到的 tag 可能是轻量的，取不到注释；强制再取一遍。
-      # 轻量 tag（打的时候忘了 -a）的 %(contents) 是提交信息而不是空，所以先看 tag 对象的类型
-      - name: 取 tag 注释当 Release 正文
+      # tag 和代码里的版本号（tauri.conf.json 与 src-tauri/Cargo.toml）必须一致，否则版本对不上
+      - name: 核对 tag 与版本号
         if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          if [ "$(git tag -l --format='%(objecttype)' "${GITHUB_REF_NAME}")" != tag ]; then
+            echo "tag ${GITHUB_REF_NAME} 是轻量 tag——用 git tag -a 打 tag，注释写更新说明"; exit 1
+          fi
+          notes="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}")"
+          if [ -z "$notes" ]; then
+            echo "tag ${GITHUB_REF_NAME} 没有注释——用 git tag -a 打 tag，注释写更新说明"; exit 1
+          fi
+          python - <<'PY'
+          import json, os, sys, tomllib
+          tag = os.environ["GITHUB_REF_NAME"]
+          conf_v = json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
+          cargo_v = tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"]
+          if f"v{conf_v}" != tag or f"v{cargo_v}" != tag:
+              sys.exit(f"版本号不一致：tag={tag}, tauri.conf.json=v{conf_v}, src-tauri/Cargo.toml=v{cargo_v}")
+          print(f"版本号一致：v{conf_v}")
+          PY
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # 在不带签名私钥的干净环境里安装锁版本的 @tauri-apps/cli，且禁用一切生命周期脚本
+      - name: 安装锁版本 Tauri CLI
+        shell: bash
+        run: npm ci --ignore-scripts
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: 打包
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        shell: bash
+        run: |
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "仓库 Secrets 里没有 TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
+          python tools/release.py build
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && 'release-dist' || 'release-dry-run' }}
+          path: dist/release/
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    permissions:
+      contents: write # 仅发布阶段持有写权限，且不接触签名私钥
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # checkout 拿到的 tag 可能是轻量的，取不到注释；强制再取一遍
+      - name: 取 tag 注释当 Release 正文
         shell: bash
         run: |
           git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
@@ -41,37 +103,14 @@ jobs:
           fi
           cat "${RUNNER_TEMP}/notes.md"
 
-      # tag 和代码里的版本号必须一致，否则装好的程序版本号和 Release 对不上，检查更新会一直报有新版
-      - name: 核对版本号
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          v=$(python -c "import json;print(json.load(open('src-tauri/tauri.conf.json',encoding='utf-8'))['version'])")
-          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "tag 是 ${GITHUB_REF_NAME}，代码里是 v$v"; exit 1; }
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: 打包
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        shell: bash
-        run: |
-          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "仓库 Secrets 里没有 TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
-          python tools/release.py build
-
-      - name: 只打包时把产物挂到 Artifacts
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v4
+      - name: 下载构建产物
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-dry-run
-          path: dist/release/
+          name: release-dist
+          path: dist/release
 
       # 建的是草稿：对外不可见、不算 latest，一键更新和下载链接都还指着上一版
       - name: 建草稿 Release、传文件
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -79,7 +118,6 @@ jobs:
 
       # 文件都在、SHA256 全对才转正；不对就停在草稿，修好后重跑会接着用这份草稿
       - name: 下载回来核对，通过后转正
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash

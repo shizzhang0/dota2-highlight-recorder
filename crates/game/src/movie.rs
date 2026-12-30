@@ -73,12 +73,36 @@ pub struct Movie {
     total: Option<u32>,
 }
 
+fn valid_prefix(prefix: &str) -> bool {
+    !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_rel_movie_dir(rel_dir: &str) -> bool {
+    let norm = rel_dir.replace('\\', "/");
+    let Some(rest) = norm.strip_prefix("movie/") else { return false };
+    !rest.is_empty() && rest.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.contains(':'))
+}
+
+/// 精确匹配属于某次 `startmovie` 录制的文件：`<prefix>.wav` 或 `<prefix><8位数字>.tga`，
+/// 避免 `d2hr_123_1` 误删同目录下的 `d2hr_123_1000000000.tga`
+fn matches_movie_file(name: &str, prefix: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix(prefix) else { return false };
+    if rest == ".wav" {
+        return true;
+    }
+    rest.strip_suffix(".tga").is_some_and(|digits| digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Movie {
     /// 发 `startmovie <prefix> tga wav framerate <fps>`，从控制台输出读出写到哪个目录。
     /// 发完游戏不会马上出帧：回放暂停着时不推进，要调用方再 `demo_resume`
     pub fn start(con: &mut Netcon, prefix: &str, fps: u32) -> Result<Movie> {
+        if !valid_prefix(prefix) {
+            bail!("录制文件前缀不合法：{prefix}");
+        }
         // 游戏会把文件名转成小写（2026-11-08 实测），统一用小写，好认出控制台那一行、删得掉自己的文件
-        let prefix = prefix.to_lowercase();
+        let prefix = prefix.to_ascii_lowercase();
         let prefix = prefix.as_str();
         con.drain(Duration::from_millis(100), Duration::from_millis(500));
         con.send(&format!("startmovie {prefix} tga wav framerate {fps}"))?;
@@ -88,6 +112,9 @@ impl Movie {
         // movie/2026_11_06_11_57_22/d2hrspeed_1080_tga.*: tga framerate 60.000000
         let rel = line.split("Started recording movie:").nth(1).and_then(|s| s.split(".*").next()).map(str::trim).context("认不出录制输出的路径")?;
         let rel_dir = rel.rsplit_once('/').map(|(d, _)| d).context("认不出录制输出的目录")?;
+        if !valid_rel_movie_dir(rel_dir) {
+            bail!("录制输出目录异常：{rel_dir}");
+        }
         let dir = crate::launch::game_dir()?.join("dota").join(rel_dir.replace('/', "\\"));
         Ok(Movie { dir, prefix: prefix.to_owned(), next: 0, total: None })
     }
@@ -147,11 +174,11 @@ impl Movie {
     }
 
     /// 删掉这次录制剩下的文件（WAV 用完之后调用），目录空了也删。
-    /// 只删自己前缀的文件：同一秒里开始的两次录制会写进同一个目录
+    /// 只删自己前缀对应的 `.wav` 和 8 位帧号 `.tga`：同一秒里开始的两次录制会写进同一个目录
     pub fn remove(&self) {
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.starts_with(&self.prefix)) {
+                if e.file_name().to_str().is_some_and(|n| matches_movie_file(n, &self.prefix)) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -163,16 +190,38 @@ impl Movie {
 
 /// 删掉 `game\dota\movie` 下名字以 `prefix` 开头的文件（上一轮程序崩溃或被强关时留下的帧），目录空了也删
 pub fn clean_leftovers(prefix: &str) {
+    let prefix = prefix.to_ascii_lowercase();
     let Ok(root) = crate::launch::game_dir().map(|d| d.join(r"dota\movie")) else { return };
     let Ok(dirs) = std::fs::read_dir(&root) else { return };
     for dir in dirs.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
         if let Ok(files) = std::fs::read_dir(&dir) {
             for f in files.flatten() {
-                if f.file_name().to_str().is_some_and(|n| n.starts_with(prefix)) {
+                if f.file_name().to_str().is_some_and(|n| n.to_ascii_lowercase().starts_with(&prefix)) {
                     let _ = std::fs::remove_file(f.path());
                 }
             }
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movie_prefix_and_rel_dir_validation_and_file_matching() {
+        assert!(valid_prefix("d2hr_123_1"));
+        assert!(!valid_prefix("d2hr;quit"));
+        assert!(!valid_prefix(""));
+        assert!(valid_rel_movie_dir("movie/2026_11_06_11_57_22"));
+        assert!(!valid_rel_movie_dir("movie/../cfg"));
+        assert!(!valid_rel_movie_dir("C:/Windows"));
+
+        assert!(matches_movie_file("d2hr_123_1.wav", "d2hr_123_1"));
+        assert!(matches_movie_file("d2hr_123_100000042.tga", "d2hr_123_1"));
+        // 序号 10 的帧号前多了 "0"，共 9 位数字，不会被前缀 d2hr_123_1 误删
+        assert!(!matches_movie_file("d2hr_123_1000000042.tga", "d2hr_123_1"));
+        assert!(!matches_movie_file("d2hr_123_10.wav", "d2hr_123_1"));
     }
 }

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use windows::Win32::Foundation::BOOL;
-use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
+use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE, SetConsoleCtrlHandler, WriteConsoleW};
 
 /// 为什么停下
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,16 @@ unsafe extern "system" fn handler(event: u32) -> BOOL {
         // 已经在停了：交给默认处理
         return BOOL(0);
     }
-    eprintln!("\n收到 Ctrl+C：做完手上这一步就停下，恢复游戏设置。再按一次 Ctrl+C 会立刻退出，设置来不及恢复。");
+    // 控制台信号处理器在独立 OS 线程运行，不能用 eprintln!（可能与 stderr 锁死锁或跨 FFI panic abort），
+    // 直接调用 WriteConsoleW 写出静态消息并忽略错误
+    const MSG: &str = "\n收到 Ctrl+C：做完手上这一步就停下，恢复游戏设置。再按一次 Ctrl+C 会立刻退出，设置来不及恢复。\n";
+    let wide: Vec<u16> = MSG.encode_utf16().collect();
+    if let Ok(h) = unsafe { GetStdHandle(STD_ERROR_HANDLE) }
+        && !h.is_invalid()
+    {
+        let mut written = 0u32;
+        let _ = unsafe { WriteConsoleW(h, &wide, Some(&mut written), None) };
+    }
     BOOL(1)
 }
 

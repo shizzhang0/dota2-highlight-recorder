@@ -7,7 +7,7 @@ import { describe } from "./events.js";
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 const $ = (id) => document.getElementById(id);
 const box = document.querySelector(".box");
-const listen = (name, fn) => window.__TAURI__.event.listen(name, (e) => fn(e.payload));
+const listen = (name, fn) => window.__TAURI__.event.listen(name, (e) => fn(e.payload)).catch(() => {});
 
 let estimated = 0, t0 = 0, timer = null, stopping = false;
 
@@ -32,7 +32,7 @@ async function start() {
   $("stop").textContent = t("ov.stop");
   $("stop").addEventListener("click", () => {
     $("stop").disabled = true;
-    invoke("stop_recording");
+    invoke("stop_recording").catch(() => {});
   });
 
   listen("language-changed", async (lang) => {

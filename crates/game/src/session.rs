@@ -3,7 +3,7 @@
 //!
 //! 我们改的设置都带 archive 标记，会写进用户的配置文件，所以必须恢复。
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::netcon::Netcon;
 
@@ -15,14 +15,30 @@ pub struct Session {
     remove_gsi: bool,
 }
 
-/// 控制台读出来的布尔值是 true/false，写回时用 1/0；字符串值加引号
-fn console_value(v: &str) -> String {
+/// 控制台读出来的布尔值是 true/false，写回时用 1/0；字符串值加引号并防止换行/引号/分号命令注入
+fn console_value(v: &str) -> Result<String> {
+    if v.contains(['\r', '\n']) {
+        bail!("控制台变量值包含换行符");
+    }
     match v {
-        "true" => "1".into(),
-        "false" => "0".into(),
-        v if v.parse::<f64>().is_ok() => v.into(),
-        v if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') => v.into(),
-        v => format!("\"{v}\""),
+        "true" => Ok("1".into()),
+        "false" => Ok("0".into()),
+        v if v.parse::<f64>().is_ok_and(f64::is_finite) => Ok(v.into()),
+        v => {
+            let inner = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+            if inner.contains('"') || inner.contains(';') {
+                bail!("控制台变量值包含非法字符：{v}");
+            }
+            Ok(format!("\"{inner}\""))
+        }
+    }
+}
+
+/// 比对两个控制台变量值是否等价（兼容布尔 "0"/"false" 与 "1"/"true"）
+fn same_value(a: &str, b: &str) -> bool {
+    match (console_value(a), console_value(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     }
 }
 
@@ -48,10 +64,11 @@ impl Session {
     /// 同 `set`，但如果当前值正好就是要设的值，说明是上一轮没恢复干净留下的，结束时恢复成游戏默认值 `default`
     /// （2026-10-26 测试时出现过一次输出目录、时间轴长度没恢复，没能复现出原因，所以加这道兜底）
     pub fn set_or_default(&mut self, name: &str, value: &str, default: Option<&str>) -> Result<()> {
+        let encoded = console_value(value)?;
         if !self.saved.iter().any(|(n, _)| n == name) {
             let current = self.con.get(name)?;
             let original = match default {
-                Some(d) if console_value(&current) == console_value(value) => {
+                Some(d) if same_value(&current, value) => {
                     eprintln!("{name} 现在是 {current}，像是上次没恢复干净，结束时恢复成默认值 {d}");
                     d.to_owned()
                 }
@@ -59,7 +76,7 @@ impl Session {
             };
             self.saved.push((name.to_owned(), original));
         }
-        self.con.send(&format!("{name} {}", console_value(value)))
+        self.con.send(&format!("{name} {encoded}"))
     }
 
     /// 按相反顺序恢复所有改过的设置，并核对恢复结果。某项失败（比如游戏崩溃、连接断了）也继续做完其余的，
@@ -69,9 +86,11 @@ impl Session {
         let _hold = crate::cancel::hold();
         let mut failed = Vec::new();
         while let Some((name, original)) = self.saved.pop() {
-            let restored = self.con.send(&format!("{name} {}", console_value(&original))).and_then(|()| self.con.get(&name));
+            let restored = console_value(&original)
+                .and_then(|val| self.con.send(&format!("{name} {val}")))
+                .and_then(|()| self.con.get(&name));
             match restored {
-                Ok(now) if now == original => {}
+                Ok(now) if same_value(&now, &original) => {}
                 Ok(now) => failed.push(format!("{name}：应为 {original}，实际 {now}")),
                 Err(e) => failed.push(format!("{name}：{e:#}")),
             }
@@ -91,5 +110,24 @@ impl Drop for Session {
         if let Err(e) = self.restore() {
             eprintln!("恢复游戏设置时出错：{e:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_value_normalizes_and_blocks_injection() {
+        assert_eq!(console_value("true").unwrap(), "1");
+        assert_eq!(console_value("false").unwrap(), "0");
+        assert_eq!(console_value("42.5").unwrap(), "42.5");
+        assert_eq!(console_value("NaN").unwrap(), "\"NaN\"");
+        assert_eq!(console_value("inf").unwrap(), "\"inf\"");
+        assert_eq!(console_value("\"hello\"").unwrap(), "\"hello\"");
+        assert!(same_value("false", "0"));
+        assert!(same_value("true", "1"));
+        assert!(console_value("\"a\"; quit; \"b\"").is_err());
+        assert!(console_value("foo\nquit").is_err());
     }
 }

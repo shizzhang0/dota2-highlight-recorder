@@ -4,16 +4,17 @@
 //! 我们的视频约 25 Mbit/s（每秒 3 MB 多），播放器每秒要发三四次请求，每次都要经过主窗口的消息线程，
 //! 界面一忙（生成缩略图、刷新页面）数据就跟不上。改成播放器自己的网络栈直接从本机读：
 //! - 只听 127.0.0.1，端口随机；
-//! - 只放行刚点开的那一个 mp4，地址里带随机令牌，换一个视频令牌就换；
+//! - 固定大小有界工作线程池（每线程 512 KB 栈，队列满快速 503），防并发连接耗尽内存或杀死 accept 循环；
+//! - 只放行刚点开的那一个已追踪/输出目录内的 mp4，地址里带 OS CSPRNG 随机令牌，换一个视频令牌就换；
 //! - 支持 Range（拖进度条、播放器分段读）。
 
 use std::fs::File;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tiny_http::{Header, Method, Response, Server, StatusCode};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 /// 现在放行的视频：(令牌, 文件)
 type Current = Arc<Mutex<Option<(String, PathBuf)>>>;
@@ -24,45 +25,90 @@ struct VideoServer {
 }
 
 static SERVER: OnceLock<VideoServer> = OnceLock::new();
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+const WORKERS: usize = 8;
+const QUEUE_CAP: usize = 32;
+const WORKER_STACK: usize = 512 << 10;
 
 fn server() -> Result<&'static VideoServer, String> {
+    if let Some(s) = SERVER.get() {
+        return Ok(s);
+    }
+    let _g = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = SERVER.get() {
         return Ok(s);
     }
     let http = Server::http("127.0.0.1:0").map_err(|e| crate::uierr::detail("err.playServer", e))?;
     let port = http.server_addr().to_ip().map(|a| a.port()).ok_or_else(|| crate::uierr::detail("err.playServer", "no port"))?;
     let current: Current = Arc::new(Mutex::new(None));
-    let shared = current.clone();
-    std::thread::spawn(move || {
-        for req in http.incoming_requests() {
-            let current = shared.clone();
-            // 播放器会同时发几个请求（开头、结尾的索引、拖动后的位置），一个请求一个线程，慢的不挡别的
-            std::thread::spawn(move || handle(req, &current));
-        }
-    });
+    let (tx, rx) = mpsc::sync_channel::<Request>(QUEUE_CAP);
+    let rx = Arc::new(Mutex::new(rx));
+
+    for i in 0..WORKERS {
+        let rx = rx.clone();
+        let current = current.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("video-http-{i}"))
+            .stack_size(WORKER_STACK)
+            .spawn(move || loop {
+                let req = {
+                    let g = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    match g.recv() {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    }
+                };
+                handle(req, &current);
+            });
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("video-http-accept".into())
+        .stack_size(WORKER_STACK)
+        .spawn(move || {
+            for req in http.incoming_requests() {
+                if let Err(TrySendError::Full(req)) = tx.try_send(req) {
+                    status(req, 503);
+                }
+            }
+        });
+
     Ok(SERVER.get_or_init(|| VideoServer { port, current }))
 }
 
-/// 随机令牌：系统给每个 RandomState 的随机种子，够防别的本机网页猜地址
-fn token() -> String {
-    let a = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    let b = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    format!("{a:016x}{b:016x}")
+/// OS CSPRNG 随机令牌（128 位），防本机其他进程/网页猜测地址
+fn token() -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+
+    let mut bytes = [0u8; 16];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .map_err(|e| crate::uierr::detail("err.playServer", e))?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
-/// 播放前调用：放行这个 mp4，返回给 `<video>` 用的地址
-#[tauri::command]
+/// 播放前调用：放行这个 mp4（须为本地已追踪或输出目录内的 mp4），返回给 `<video>` 用的地址
+#[tauri::command(async)]
 pub fn video_url(path: String) -> Result<String, String> {
-    let p = Path::new(&path);
-    if !p.is_file() {
+    let clean = crate::pathutil::normalize_existing(Path::new(&path))?;
+    if !clean.is_file() {
         return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })));
     }
-    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+    if !clean.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
         return Err(crate::uierr::with("err.notMp4", serde_json::json!({ "path": path })));
     }
+    if !crate::pathutil::is_tracked_video(&clean) {
+        return Err(crate::uierr::with("err.fileMissing", serde_json::json!({ "path": path })));
+    }
     let s = server()?;
-    let t = token();
-    *s.current.lock().unwrap() = Some((t.clone(), p.to_path_buf()));
+    let t = token()?;
+    *s.current.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.clone(), clean));
     Ok(format!("http://127.0.0.1:{}/{t}/video.mp4", s.port))
 }
 
@@ -84,6 +130,9 @@ fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
     let (start, end) = match (a.trim(), b.trim()) {
         ("", n) => {
             let n: u64 = n.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
             (len.saturating_sub(n), len.checked_sub(1)?)
         }
         (s, "") => (s.parse().ok()?, len.checked_sub(1)?),
@@ -97,7 +146,7 @@ fn handle(req: tiny_http::Request, current: &Current) {
         return status(req, 405);
     }
     let file = {
-        let cur = current.lock().unwrap();
+        let cur = current.lock().unwrap_or_else(|e| e.into_inner());
         match cur.as_ref() {
             Some((t, p)) if req.url() == format!("/{t}/video.mp4") => p.clone(),
             _ => return status(req, 404),
@@ -129,9 +178,32 @@ fn handle(req: tiny_http::Request, current: &Current) {
     if code == 206 {
         headers.push(header("Content-Range", &format!("bytes {start}-{end}/{len}")));
     }
-    let body: Box<dyn Read + Send> = if *req.method() == Method::Head { Box::new(std::io::empty()) } else { Box::new(BufReader::with_capacity(256 * 1024, f).take(body_len)) };
+    let body: Box<dyn Read + Send> = if *req.method() == Method::Head {
+        Box::new(std::io::empty())
+    } else {
+        Box::new(BufReader::with_capacity(256 * 1024, f).take(body_len))
+    };
     // 长度已知，总是带 Content-Length（tiny_http 默认大于 32 KB 就改成分块传输、不给长度）。
     // 播放器关掉或拖走时会断开连接，写失败就算了
-    let resp = Response::new(StatusCode(code), headers, body, Some(body_len as usize), None).with_chunked_threshold(usize::MAX);
+    let resp = Response::new(StatusCode(code), headers, body, usize::try_from(body_len).ok(), None).with_chunked_threshold(usize::MAX);
     let _ = req.respond(resp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_range_and_csprng_token() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=-0", 1000), None);
+        assert_eq!(parse_range("bytes=0-10,20-30", 1000), None);
+        assert_eq!(parse_range("bytes=0-0", 0), None);
+        let t1 = token().unwrap();
+        let t2 = token().unwrap();
+        assert_eq!(t1.len(), 32);
+        assert_ne!(t1, t2);
+    }
 }

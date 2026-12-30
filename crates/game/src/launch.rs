@@ -47,14 +47,29 @@ pub fn netcon_ready(port: u16) -> bool {
     TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_ok()
 }
 
+/// 组装 dota2.exe 启动参数：剥离用户参数里自带的 `-netconport <port>`，再把我们的 `-netconport` 放在最后防止被覆盖
+fn build_launch_args(port: u16, extra: &[String]) -> Vec<String> {
+    let mut args = vec!["-insecure".to_owned(), "-novid".to_owned(), "-console".to_owned()];
+    let mut i = 0;
+    while i < extra.len() {
+        if extra[i].eq_ignore_ascii_case("-netconport") {
+            i += 2;
+            continue;
+        }
+        args.push(extra[i].clone());
+        i += 1;
+    }
+    args.push("-netconport".to_owned());
+    args.push(port.to_string());
+    args
+}
+
 /// 启动游戏并开放 netcon。`-insecure` 必须带：不带时游戏不开 netcon 端口，带了 VAC 不加载、进不了匹配。
 /// `extra` 放用户自己的启动参数（如国服的 `-perfectworld`）。要求 Steam 已登录
 pub fn launch(port: u16, extra: &[String]) -> Result<Child> {
     let game = game_dir()?;
     let bin = game.join(r"bin\win64");
-    let port = port.to_string();
-    let mut args = vec!["-netconport", &port, "-insecure", "-novid", "-console"];
-    args.extend(extra.iter().map(String::as_str));
+    let args = build_launch_args(port, extra);
     dont_inherit_std_handles();
     Command::new(bin.join("dota2.exe"))
         .args(&args)
@@ -74,7 +89,7 @@ pub fn launch(port: u16, extra: &[String]) -> Result<Child> {
 
 /// 子进程会继承所有可继承的句柄，包括我们自己的标准输出（调用方给的管道），即使给子进程设了 Stdio::null。
 /// 游戏继承了管道，调用方就要等游戏退出才读到管道结束（2026-10-22 测试时命令一直不返回）
-fn dont_inherit_std_handles() {
+pub(crate) fn dont_inherit_std_handles() {
     use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
     use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
     for std in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
@@ -99,4 +114,16 @@ pub fn wait_netcon(port: u16, timeout: Duration) -> Result<()> {
         std::thread::sleep(Duration::from_secs(1));
     }
     bail!("等了 {timeout:?} netcon 端口 {port} 仍未开放")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_launch_args_overrides_user_netconport() {
+        let extra = vec!["-perfectworld".into(), "-netconport".into(), "9999".into(), "-w".into(), "1920".into()];
+        let args = build_launch_args(2121, &extra);
+        assert_eq!(args, vec!["-insecure", "-novid", "-console", "-perfectworld", "-w", "1920", "-netconport", "2121"]);
+    }
 }

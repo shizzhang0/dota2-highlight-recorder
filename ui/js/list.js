@@ -35,7 +35,7 @@ function confirmDelete(dialog, ids) {
   });
 }
 
-export async function showHome(view, dialog, { openMatch }) {
+export async function showHome(view, dialog, { openMatch, alive = () => true, onCleanup }) {
   const idInput = el("input", { type: "text", placeholder: t("list.idPlaceholder"), inputmode: "numeric" });
   const idBtn = el("button", { type: "button" }, t("home.openId"));
   const idMsg = el("span", { class: "muted" });
@@ -100,11 +100,14 @@ export async function showHome(view, dialog, { openMatch }) {
 
   let recorded = new Map();
   let picked = new Set();
+  let loadSeq = 0;
 
   /** 读录像列表和已录段数，读不了就在列表位置显示错误、返回 false。打开页面和点「刷新」都走这里 */
   async function load() {
+    const seq = ++loadSeq;
     try {
       const [list, history] = await Promise.all([api.listReplays(), api.recordedMatches().catch(() => [])]);
+      if (seq !== loadSeq || !alive()) return false;
       rows = list;
       // 已录几个视频：从"已录视频"的记录里数（文件还在的才算），单段加上集锦、成品。
       // 原来只数单段，2026-11-18 起拼完就删单段，只录了成品的比赛就显示不出来
@@ -114,6 +117,7 @@ export async function showHome(view, dialog, { openMatch }) {
         if (n) recorded.set(m.match_id, n);
       }
     } catch (e) {
+      if (seq !== loadSeq || !alive()) return false;
       rows = [];
       tableBox.replaceChildren(el("p", { class: "error" }, e.message));
       return false;
@@ -135,15 +139,19 @@ export async function showHome(view, dialog, { openMatch }) {
     refreshBtn.disabled = false;
     refreshBtn.classList.remove("busy");
     tableBox.classList.remove("stale");
-    if (ok && tableBox.isConnected) renderTable();
+    if (ok && alive() && tableBox.isConnected) renderTable();
   }
   refreshBtn.addEventListener("click", refresh);
-  // 下载列表里有一场下好了：在这页上就刷新，新卡片出来；离开这页后自己摘掉
+  // 下载列表里有一场下好了：在这页上就刷新，新卡片出来；离开这页立即摘掉
   const offDone = downloads.onDone(() => (tableBox.isConnected ? refresh() : offDone()));
+  onCleanup?.(offDone);
 
+  let acctSeq = 0;
   /** 标题旁的账号下拉：头像、昵称（读不到就是账号 ID）；展开后列出本机玩过 Dota 的账号 */
   async function loadAccounts() {
+    const seq = ++acctSeq;
     const info = await api.accounts().catch(() => null);
+    if (seq !== acctSeq || !alive()) return;
     if (!info || info.accounts.length < 2) return acctBox.replaceChildren();
     const cur = info.accounts.find((a) => a.id === info.current) ?? info.accounts[0];
     const label = (a) => a.name ?? String(a.id);
@@ -191,6 +199,10 @@ export async function showHome(view, dialog, { openMatch }) {
   };
   document.addEventListener("click", onDoc);
   document.addEventListener("keydown", onDoc);
+  onCleanup?.(() => {
+    document.removeEventListener("click", onDoc);
+    document.removeEventListener("keydown", onDoc);
+  });
 
   /** 删掉这些录像（移到回收站），成功后从列表里去掉 */
   const remove = async (ids) => {
@@ -295,5 +307,5 @@ export async function showHome(view, dialog, { openMatch }) {
     sync();
   }
   loadAccounts();
-  if (await load()) renderTable();
+  if ((await load()) && alive()) renderTable();
 }

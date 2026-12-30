@@ -37,14 +37,18 @@ pub struct Naming {
 impl Naming {
     /// 文件名里这名玩家的英雄
     pub fn hero(&self, r: &Replay, player: usize) -> String {
-        let id = r.players[player].hero.trim_start_matches("npc_dota_hero_");
+        let Some(p) = r.players.get(player) else { return format!("p{player}") };
+        let id = p.hero.trim_start_matches("npc_dota_hero_");
         part(self.heroes.get(id).map_or(id, String::as_str))
     }
 }
 
-/// 文件名里的一段：空白换成下划线（英文名「Queen of Pain」「Kill highlights」），Windows 文件名不允许的字符也换掉
+/// 文件名里的一段：空白换成下划线（英文名「Queen of Pain」「Kill highlights」），Windows 文件名不允许的字符与控制字符也换掉
 fn part(s: &str) -> String {
-    s.trim().chars().map(|c| if c.is_whitespace() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect()
+    s.trim()
+        .chars()
+        .map(|c| if c.is_whitespace() || c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+        .collect()
 }
 
 /// "开打"看谁和谁之间的伤害
@@ -202,11 +206,11 @@ pub struct Clip {
 
 impl Clip {
     pub fn start(&self) -> f32 {
-        self.spans[0].start
+        self.spans.first().map_or(0.0, |s| s.start)
     }
 
     pub fn end(&self) -> f32 {
-        self.spans[self.spans.len() - 1].end
+        self.spans.last().map_or(0.0, |s| s.end)
     }
 
     /// 成片时长（剪掉的空档不算）
@@ -261,9 +265,6 @@ pub const LOW_HP_RATIO: f32 = 0.10;
 const COUNTER_WINDOW: f32 = 20.0;
 /// 残血反杀要求被杀者在击杀前这么多秒内打过他
 const COUNTER_RECENT: f32 = 10.0;
-/// 击杀前这么多秒内（含击杀那一刻）他自己死过，就是死后靠持续伤害、延迟技能拿的人头，不算。
-/// 复活最快也要几秒，这段时间里死过就说明击杀时他是死的
-const DEAD_BEFORE: f32 = 5.0;
 /// 有效助攻看击杀前多少秒
 pub const ASSIST_WINDOW: f32 = 10.0;
 /// 有效助攻：他打出被杀者这段时间受到的英雄伤害的至少这么多（或者控过被杀者）
@@ -320,17 +321,28 @@ pub fn effective_assist(r: &Replay, player: usize, k: &Kill) -> bool {
 pub fn low_hp_counter(r: &Replay, k: &Kill) -> bool {
     let Some(killer) = k.killer else { return false };
     let (t, victim) = (k.game_time, k.victim);
-    if r.kills.iter().any(|o| o.victim == killer && o.tick <= k.tick && o.game_time >= t - DEAD_BEFORE) {
+    // 找击杀者在此之前（含同 tick）最近一次阵亡：
+    // - 同 tick 阵亡直接不算；
+    // - 交手起点、近 10 秒受击、最低血量都严格限制在该次阵亡之后（d.tick > last_death）：
+    //   死后 0–10 秒靠持续伤害/召唤物击杀不会再受击，自动排除；死前残血买活满血后再杀也排除；
+    //   真正买活或不朽盾复活后再次残血反杀则准确保留
+    let last_death = r.kills.iter().filter(|o| o.victim == killer && o.tick <= k.tick).map(|o| o.tick).max();
+    if last_death == Some(k.tick) {
         return false;
     }
+    let alive_after_death = |tick: u32| last_death.is_none_or(|dt| tick > dt);
     let w = damage_between(r, t - COUNTER_WINDOW, t);
-    let Some(first) = w.iter().find(|d| (d.attacker == victim && d.target == killer) || (d.attacker == killer && d.target == victim)).map(|d| d.game_time) else {
+    let Some(first) = w
+        .iter()
+        .find(|d| alive_after_death(d.tick) && ((d.attacker == victim && d.target == killer) || (d.attacker == killer && d.target == victim)))
+        .map(|d| d.game_time)
+    else {
         return false;
     };
-    if !w.iter().any(|d| d.attacker == victim && d.target == killer && d.game_time >= t - COUNTER_RECENT) {
+    if !w.iter().any(|d| alive_after_death(d.tick) && d.attacker == victim && d.target == killer && d.game_time >= t - COUNTER_RECENT) {
         return false;
     }
-    let Some(low) = w.iter().filter(|d| d.target == killer && d.game_time >= first && d.target_health > 0).min_by_key(|d| d.target_health) else {
+    let Some(low) = w.iter().filter(|d| alive_after_death(d.tick) && d.target == killer && d.game_time >= first && d.target_health > 0).min_by_key(|d| d.target_health) else {
         return false;
     };
     r.max_health_at(killer, low.tick).is_some_and(|max| low.target_health as f32 <= max as f32 * LOW_HP_RATIO)
@@ -376,26 +388,61 @@ pub fn fight_start(r: &Replay, kill: &Kill, anchor: Anchor, damage_gap: f32, win
 
 /// 同 [`fight_start`]，以 `actor` 为主角（助攻片段里是助攻的人）：口径里的"击杀者"换成他
 pub fn fight_start_of(r: &Replay, actor: usize, kill: &Kill, anchor: Anchor, damage_gap: f32, window: f32) -> Option<f32> {
+    fight_start_inner(r, actor, kill, anchor, damage_gap, window, false)
+}
+
+/// 助攻片段用的回溯：助攻者可能在击杀前 4–10 秒打出核心伤害或控制、之后由队友收尾。
+/// 先在 `window` 内找到助攻者最近一次相关伤害或对被杀者的控制作为锚点，再按 `damage_gap` 往前链式回溯
+fn fight_start_assist(r: &Replay, actor: usize, kill: &Kill, anchor: Anchor, damage_gap: f32, window: f32) -> Option<f32> {
+    fight_start_inner(r, actor, kill, anchor, damage_gap, window, true)
+}
+
+fn fight_start_inner(r: &Replay, actor: usize, kill: &Kill, anchor: Anchor, damage_gap: f32, window: f32, assist_mode: bool) -> Option<f32> {
     let victim = kill.victim;
     let enemy = |a: usize, b: usize| r.players[a].team != r.players[b].team;
-    let relevant = |d: &replay::Damage| match anchor {
+    let relevant_dmg = |d: &replay::Damage| match anchor {
         Anchor::Victim => (d.target == victim && enemy(d.attacker, victim)) || (d.attacker == victim && enemy(d.target, victim)),
         Anchor::KillerVictim => (d.attacker == actor && d.target == victim) || (d.attacker == victim && d.target == actor),
         Anchor::KillerAny => (d.attacker == actor && enemy(d.target, actor)) || (d.target == actor && enemy(d.attacker, actor)),
     };
-    // 伤害按时间排好序，先二分找到击杀那一刻，再往前走
     let t = kill.game_time;
-    let end = r.damage.partition_point(|d| d.game_time <= t + 0.05);
+    let min_t = t - window;
+    let dmg_end = r.damage.partition_point(|d| d.game_time <= t + 0.05);
+    if !assist_mode {
+        // 击杀口径保持与 docs/clip-rules.md 一致：从击杀时刻起，相关伤害间隔超过 damage_gap 即停
+        let mut cursor = t;
+        let mut found = None;
+        for d in r.damage[..dmg_end].iter().rev() {
+            if d.game_time < min_t || cursor - d.game_time > damage_gap {
+                break;
+            }
+            if relevant_dmg(d) {
+                cursor = d.game_time;
+                found = Some(cursor);
+            }
+        }
+        return found;
+    }
+    // 助攻口径：把 [min_t, t] 内相关伤害与助攻者对被杀者的控制合并按时间倒序遍历；
+    // 未找到首条相关操作前仅受 min_t 限制，锚定后再按 damage_gap 向前扩展
+    let dmg_start = r.damage[..dmg_end].partition_point(|d| d.game_time < min_t);
+    let dis_end = r.disables.partition_point(|d| d.game_time <= t + 0.05);
+    let dis_start = r.disables[..dis_end].partition_point(|d| d.game_time < min_t);
+    let mut times: Vec<f32> = r.damage[dmg_start..dmg_end]
+        .iter()
+        .filter(|d| relevant_dmg(d))
+        .map(|d| d.game_time)
+        .chain(r.disables[dis_start..dis_end].iter().filter(|d| d.attacker == actor && d.target == victim).map(|d| d.game_time))
+        .collect();
+    times.sort_by(|a, b| a.total_cmp(b));
     let mut cursor = t;
     let mut found = None;
-    for d in r.damage[..end].iter().rev() {
-        if d.game_time < t - window || cursor - d.game_time > damage_gap {
+    for gt in times.into_iter().rev() {
+        if found.is_some() && cursor - gt > damage_gap {
             break;
         }
-        if relevant(d) {
-            cursor = d.game_time;
-            found = Some(cursor);
-        }
+        cursor = gt;
+        found = Some(gt);
     }
     found
 }
@@ -433,9 +480,16 @@ pub fn plan(r: &Replay, player: usize, p: &Params) -> Vec<Clip> {
     // 每件事一段：击杀、助攻从这波开打到事后 `post` 秒（镜头跟着他）；抢盾从肉山被杀前一点到抢到盾后
     let segment = |e: Event| {
         let (start, at) = match e {
-            Event::Kill(i) | Event::Assist(i) => {
+            Event::Kill(i) => {
                 let k = &r.kills[i];
                 let lead = fight_start_of(r, player, k, p.anchor, p.damage_gap, p.max_lead)
+                    .map_or(p.min_lead, |s| (k.game_time - s + p.pre).clamp(p.min_lead, p.max_lead));
+                (k.game_time - lead, k.game_time)
+            }
+            Event::Assist(i) => {
+                let k = &r.kills[i];
+                let window = p.max_lead.max(ASSIST_WINDOW);
+                let lead = fight_start_assist(r, player, k, p.anchor, p.damage_gap, window)
                     .map_or(p.min_lead, |s| (k.game_time - s + p.pre).clamp(p.min_lead, p.max_lead));
                 (k.game_time - lead, k.game_time)
             }
@@ -447,14 +501,17 @@ pub fn plan(r: &Replay, player: usize, p: &Params) -> Vec<Clip> {
         };
         Span { start: start.max(first), end: (at + p.post).min(last) }
     };
-    // 截完起止后没有长度的（录像开头之前、结尾之后的事）不出片段，免得录出负时长的段
-    events.retain(|&(_, e)| {
-        let s = segment(e);
-        s.end > s.start
-    });
+    // 每个事件只算一次 segment 并缓存，截完起止后没有长度的（录像开头之前、结尾之后的事）不出片段
+    let events: Vec<(f32, Event, Span)> = events
+        .into_iter()
+        .filter_map(|(at, e)| {
+            let s = segment(e);
+            (s.end > s.start).then_some((at, e, s))
+        })
+        .collect();
 
     // 时间上挨着的合成一个片段
-    let mut groups: Vec<Vec<(f32, Event)>> = Vec::new();
+    let mut groups: Vec<Vec<(f32, Event, Span)>> = Vec::new();
     for e in events {
         match groups.last_mut() {
             Some(g) if e.0 - g.last().unwrap().0 <= p.merge_gap => g.push(e),
@@ -465,9 +522,9 @@ pub fn plan(r: &Replay, player: usize, p: &Params) -> Vec<Clip> {
     groups
         .into_iter()
         // 抢盾不单独成片段：只有抢盾、前后没有他的击杀助攻的那一组不要（2026-11-22）
-        .filter(|g| g.iter().any(|&(_, e)| !matches!(e, Event::Aegis(_))))
+        .filter(|g| g.iter().any(|&(_, e, _)| !matches!(e, Event::Aegis(_))))
         .map(|g| {
-            let mut segs: Vec<Span> = g.iter().map(|&(_, e)| segment(e)).collect();
+            let mut segs: Vec<Span> = g.iter().map(|&(_, _, s)| s).collect();
             segs.sort_by(|a, b| a.start.total_cmp(&b.start));
             // 空档不超过 keep_gap 的连起来；连起来的部分记下内部的空档，超长时优先在那里拆
             let mut runs: Vec<(Span, Vec<Span>)> = Vec::new();
@@ -484,10 +541,13 @@ pub fn plan(r: &Replay, player: usize, p: &Params) -> Vec<Clip> {
             }
             let spans: Vec<Span> = runs.iter().map(|(s, _)| *s).collect();
             let exports = runs.iter().flat_map(|(s, gaps)| split(*s, gaps, p.max_export)).collect();
-            let kills: Vec<usize> = g.iter().filter_map(|&(_, e)| if let Event::Kill(i) = e { Some(i) } else { None }).collect();
-            let assists: Vec<usize> = g.iter().filter_map(|&(_, e)| if let Event::Assist(i) = e { Some(i) } else { None }).collect();
-            let aegis_steal = g.iter().any(|&(_, e)| matches!(e, Event::Aegis(_)));
-            let kill_window = kills.iter().map(|&i| segment(Event::Kill(i))).reduce(|a, b| Span { start: a.start.min(b.start), end: a.end.max(b.end) });
+            let kills: Vec<usize> = g.iter().filter_map(|&(_, e, _)| if let Event::Kill(i) = e { Some(i) } else { None }).collect();
+            let assists: Vec<usize> = g.iter().filter_map(|&(_, e, _)| if let Event::Assist(i) = e { Some(i) } else { None }).collect();
+            let aegis_steal = g.iter().any(|&(_, e, _)| matches!(e, Event::Aegis(_)));
+            let kill_window = g
+                .iter()
+                .filter_map(|&(_, e, s)| matches!(e, Event::Kill(_)).then_some(s))
+                .reduce(|a, b| Span { start: a.start.min(b.start), end: a.end.max(b.end) });
             let (multi_kill, kill_streak) = match (kills.first(), kills.last()) {
                 (Some(&a), Some(&b)) => {
                     let (from, to) = (r.kills[a].game_time - 1.0, r.kills[b].game_time + 1.0);
@@ -530,6 +590,9 @@ pub enum Collection {
 
 impl Collection {
     pub fn of<'a>(clips: impl IntoIterator<Item = &'a Clip> + Clone) -> Collection {
+        if clips.clone().into_iter().next().is_none() {
+            return Collection::Mixed;
+        }
         let all = |f: fn(&Clip) -> bool| clips.clone().into_iter().all(f);
         if all(|c| c.aegis_steal) {
             Collection::Aegis
@@ -691,8 +754,13 @@ impl Product {
 
     /// 文件名（不含扩展名）：`比赛ID_英雄_击杀集锦`、`9096983180_Sven_Kill_highlights`（一种一个，不带时间）
     pub fn file_name(&self, r: &Replay, clips: &[Clip], n: &Naming) -> String {
-        let player = clips[self.clips[0]].player;
-        format!("{}_{}_{}", r.match_id, n.hero(r, player), self.kind.file_label(n.lang))
+        let hero = self
+            .clips
+            .first()
+            .and_then(|&i| clips.get(i))
+            .map(|c| n.hero(r, c.player))
+            .unwrap_or_else(|| "unknown".into());
+        format!("{}_{}_{}", r.match_id, hero, self.kind.file_label(n.lang))
     }
 }
 
@@ -805,7 +873,7 @@ pub fn products(r: &Replay, clips: &[Clip]) -> Vec<Product> {
 
 /// 把一段连续内容拆成不超过 `max` 秒的导出：先在内部空档的中点拆，拆完还超长的部分再均分
 fn split(run: Span, gaps: &[Span], max: f32) -> Vec<Export> {
-    if run.len() <= max {
+    if !max.is_finite() || max <= 0.0 || run.len() <= max {
         return vec![Export { span: run, mid_action: false }];
     }
     // 贪心：从头开始，尽量往后找一个空档中点作为拆分点
@@ -822,11 +890,12 @@ fn split(run: Span, gaps: &[Span], max: f32) -> Vec<Export> {
                 // 下一个空档太远（或没有空档）：这一截连续画面只能在中间拆
                 let next_cut = cuts.iter().find(|&&c| c > start).copied().unwrap_or(run.end);
                 let piece = Span { start, end: next_cut };
-                let n = (piece.len() / max).ceil() as usize;
+                let n = (piece.len() / max).ceil().max(1.0) as usize;
                 let step = piece.len() / n as f32;
                 for k in 0..n {
                     let s = start + step * k as f32;
-                    out.push(Export { span: Span { start: s, end: s + step }, mid_action: k > 0 });
+                    let e = if k + 1 == n { next_cut } else { s + step };
+                    out.push(Export { span: Span { start: s, end: e }, mid_action: k > 0 });
                 }
                 start = next_cut;
             }
@@ -840,8 +909,8 @@ fn split(run: Span, gaps: &[Span], max: f32) -> Vec<Export> {
 
 /// 游戏时钟格式化成文件名里用的 `mm-ss`（号角前为 `-mm-ss`）
 pub fn mmss(t: f32) -> String {
-    let sign = if t < 0.0 { "-" } else { "" };
     let s = t.abs().round() as u32;
+    let sign = if s > 0 && t < 0.0 { "-" } else { "" };
     format!("{sign}{:02}-{:02}", s / 60, s % 60)
 }
 
@@ -887,5 +956,82 @@ mod tests {
     fn ui_language() {
         assert_eq!(Lang::of_ui("zh-CN"), Lang::Zh);
         assert_eq!(Lang::of_ui("en"), Lang::En);
+    }
+
+    fn dummy_replay() -> Replay {
+        let players = (0..10)
+            .map(|i| replay::Player {
+                player_id: i,
+                name: format!("p{i}"),
+                account_id: i as u32,
+                team: if i < 5 { 2 } else { 3 },
+                hero: format!("npc_dota_hero_h{i}"),
+            })
+            .collect();
+        Replay {
+            match_id: 1,
+            game_build: 7023,
+            game_mode: 22,
+            lobby_type: None,
+            league: None,
+            playback_ticks: 30000,
+            game_start_time: 100.0,
+            players,
+            kills: vec![],
+            multi_kills: vec![],
+            kill_streaks: vec![],
+            damage: vec![],
+            clock: vec![
+                replay::ClockSample { tick: 3000, game_time: 0.0 },
+                replay::ClockSample { tick: 30000, game_time: 900.0 },
+            ],
+            disables: vec![],
+            max_health: vec![replay::MaxHealthSample { tick: 3000, max: vec![1000; 10] }],
+            roshan_kills: vec![],
+            aegis_steals: vec![],
+        }
+    }
+
+    #[test]
+    fn assist_fight_start_catches_earlier_damage_and_disables() {
+        let mut r = dummy_replay();
+        let k = Kill { tick: 6000, game_time: 100.0, victim: 5, killer: Some(1), killer_unit: String::new(), assists: vec![0] };
+        // 助攻者 #0 在击杀前 5 秒先手晕住被杀者 #5，随后队友收尾（间隔超过 3 秒 damage_gap）
+        r.disables.push(replay::Disable { tick: 5850, game_time: 95.0, attacker: 0, target: 5 });
+        assert_eq!(fight_start_assist(&r, 0, &k, Anchor::KillerAny, 3.0, 10.0), Some(95.0));
+        // 若在 95 秒之前 2 秒还打过伤害，应顺着 damage_gap 继续往前链到 93 秒
+        r.damage.push(replay::Damage { tick: 5790, game_time: 93.0, attacker: 0, target: 5, value: 200, target_health: 800, via_source: false });
+        assert_eq!(fight_start_assist(&r, 0, &k, Anchor::KillerAny, 3.0, 10.0), Some(93.0));
+    }
+
+    #[test]
+    fn low_hp_counter_excludes_post_death_and_buyback_but_keeps_post_revive_turnaround() {
+        let mut r = dummy_replay();
+        // 场景 1：#0 在 93s 被打残，93.5s 阵亡，100s（6.5s 后，超过旧 5s 窗口）靠持续伤害击杀 #5 -> 不算反杀
+        r.kills.push(Kill { tick: 5805, game_time: 93.5, victim: 0, killer: Some(5), killer_unit: String::new(), assists: vec![] });
+        let dot_kill = Kill { tick: 6000, game_time: 100.0, victim: 5, killer: Some(0), killer_unit: String::new(), assists: vec![] };
+        r.damage.push(replay::Damage { tick: 5790, game_time: 93.0, attacker: 5, target: 0, value: 920, target_health: 80, via_source: false });
+        assert!(!low_hp_counter(&r, &dot_kill));
+
+        // 场景 2：#0 买活满血回来在 98s 受到 #5 轻伤（900/1000 血），100s 击杀 #5 -> 不应借用死前 80 血判为残血反杀
+        r.damage.push(replay::Damage { tick: 5940, game_time: 98.0, attacker: 5, target: 0, value: 100, target_health: 900, via_source: false });
+        assert!(!low_hp_counter(&r, &dot_kill));
+
+        // 场景 3：买活/带盾复活后在 99s 再次被打到 70 血（7%），100s 反杀 #5 -> 应算残血反杀
+        r.damage.push(replay::Damage { tick: 5970, game_time: 99.0, attacker: 5, target: 0, value: 830, target_health: 70, via_source: false });
+        assert!(low_hp_counter(&r, &dot_kill));
+    }
+
+    #[test]
+    fn collection_split_mmss_and_control_chars_edge_cases() {
+        assert_eq!(Collection::of(std::iter::empty()), Collection::Mixed);
+        assert_eq!(split(Span { start: 0.0, end: 100.0 }, &[], 0.0).len(), 1);
+        assert_eq!(split(Span { start: 0.0, end: 100.0 }, &[], -5.0).len(), 1);
+        assert_eq!(split(Span { start: 0.0, end: 100.0 }, &[], f32::NAN).len(), 1);
+        let chunks = split(Span { start: 0.0, end: 100.0 }, &[], 30.0);
+        assert_eq!(chunks.last().unwrap().span.end, 100.0);
+        assert_eq!(mmss(-0.2), "00-00");
+        assert_eq!(mmss(-5.0), "-00-05");
+        assert_eq!(part("hi\x07\nworld"), "hi__world");
     }
 }

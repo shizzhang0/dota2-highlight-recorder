@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay-prompt",
+  "description": "悬浮进度窗与置顶确认弹窗最小权限：仅监听事件",
+  "windows": [
+    "overlay",
+    "prompt"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
