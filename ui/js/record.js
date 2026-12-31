@@ -505,12 +505,14 @@ export function showRecording(view, { onVideos, onRetry, cmp = {}, onCleanup }) 
     stepper.hidden = !rec.videos.length;
     if (stepper.hidden) return;
     const f = rec.result;
-    const clipsDone = Boolean(rec.compiling) || (f && rec.done.size === rec.clips.length);
+    const skipClips = Boolean(rec.cmp && !rec.cmp.todo.length);
+    const clipsDone = Boolean(rec.compiling) || skipClips || (f && rec.done.size === rec.clips.length);
     // 合集有场次没录成：第一步打「!」，等用户选重试还是用已录的合成
     const s1 = clipsDone ? "ok" : f ? (rec.cmp && cmpKind(f) === "partial" ? "attn" : "") : "on";
-    const s2 = f ? (f.products ? "ok" : "") : rec.compiling ? "on" : "";
+    const s2 = f ? (f.products ? "ok" : "") : rec.compiling || skipClips ? "on" : "";
     const item = (state, n, label) => el("span", { class: `s ${state}` }, el("span", { class: "n" }, state === "ok" ? "✓" : state === "attn" ? "!" : String(n)), label);
-    stepper.replaceChildren(item(s1, 1, t("rec.stepClips")), el("span", { class: "line" }), item(s2, 2, t("rec.stepVideos")));
+    const lineState = s2 === "ok" ? " done" : s1 === "ok" && s2 === "on" ? " active" : s1 === "ok" ? " half" : "";
+    stepper.replaceChildren(item(s1, 1, t("rec.stepClips")), el("span", { class: `line${lineState}` }), item(s2, 2, t("rec.stepVideos")));
   };
   // 要生成的视频：等待 / 生成中 N% / 已生成；录完后没生成的写「未生成」。成品是全部做好才一起改名的，有一个就是全都有
   const drawVideos = () => {

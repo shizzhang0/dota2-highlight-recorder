@@ -645,16 +645,21 @@ button.back:hover:not(:disabled) { background: none; color: var(--text); }
 .rec-step.done .st { color: var(--radiant); }
 .rec-step.cur { border-color: var(--accent); }
 .rec-step.cur .st { color: var(--accent); }
-/* 录制页的两步（2026-12-07）：标题下「① 录制片段 — ② 生成视频」，正在做的红底、做完的绿色对勾；片段卡片下面是要生成的视频 */
-.stepper { display: flex; align-items: center; gap: 10px; margin: -6px 0 16px; font-size: 14px; color: var(--muted); }
+/* 录制页的两步（2026-12-07；2026-12-31 改为通栏步骤条）：标题下「① 录制片段 ——— ② 生成视频」，对齐下方卡片宽度 */
+.stepper { display: flex; align-items: center; gap: 14px; margin: -2px 0 16px; padding: 9px 18px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--line); font-size: 15px; color: var(--muted); }
 .stepper[hidden] { display: none; }
-.stepper .s { display: flex; align-items: center; gap: 8px; }
-.stepper .n { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 600 12px var(--num); border: 1px solid var(--line-hover); }
+.stepper .s { display: flex; align-items: center; gap: 9px; flex: none; }
+.stepper .n { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font: 700 13px/1 var(--num); border: 1px solid var(--line-hover); }
 .stepper .s.on { color: var(--text); font-weight: 600; }
-.stepper .s.on .n { background: var(--accent); border-color: var(--accent); color: #fff; }
-.stepper .s.ok { color: var(--radiant); }
-.stepper .s.ok .n { border-color: rgba(91, 176, 127, .6); color: var(--radiant); }
-.stepper .line { width: 48px; height: 1px; background: var(--line-hover); }
+.stepper .s.on .n { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.stepper .s.ok { color: var(--radiant); font-weight: 500; }
+.stepper .s.ok .n { border-color: rgba(91, 176, 127, .75); background: rgba(91, 176, 127, .14); color: var(--radiant); }
+.stepper .s.attn { color: var(--tag-text); font-weight: 600; }
+.stepper .s.attn .n { border-color: rgba(240, 160, 143, .75); background: rgba(240, 160, 143, .12); color: var(--tag-text); }
+.stepper .line { flex: 1; height: 2px; border-radius: 2px; background: var(--line-hover); }
+.stepper .line.active { background: linear-gradient(90deg, rgba(91, 176, 127, .8), rgba(200, 67, 47, .7)); }
+.stepper .line.half { background: linear-gradient(90deg, rgba(91, 176, 127, .75), var(--line-hover)); }
+.stepper .line.done { background: rgba(91, 176, 127, .75); }
 .rec-videos-head { margin-top: 20px !important; }
 .rec-videos { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
 .rec-videos[hidden] { display: none; }
@@ -737,8 +742,6 @@ details.rec-log .log { margin-top: 10px; }
 .rgroup-head .gst.fail { color: var(--danger); }
 .rgroup.failed .rec-step { opacity: .55; }
 .rec-step .tr small { margin-right: 6px; color: var(--muted); font-weight: 400; }
-.stepper .s.attn { color: var(--tag-text); font-weight: 600; }
-.stepper .s.attn .n { border-color: rgba(240, 160, 143, .6); color: var(--tag-text); }
 .rec-now .choice { display: flex; gap: 10px; margin-top: 12px; }
 /* 录合集时没在录哪一场：几个英雄斜切拼在一起（2026-12-10 用户选的 A），一块一个英雄，中间斜的缝 */
 .hero-strips { display: flex; aspect-ratio: 16 / 9; border-radius: 6px; overflow: hidden; background: #0b0c0e; }
