@@ -40,14 +40,14 @@ jobs:
           if [ -z "$notes" ]; then
             echo "tag ${GITHUB_REF_NAME} 没有注释——用 git tag -a 打 tag，注释写更新说明"; exit 1
           fi
-          python - <<'PY'
+          python -X utf8 - <<'PY'
           import json, os, sys, tomllib
           tag = os.environ["GITHUB_REF_NAME"]
           conf_v = json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
           cargo_v = tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"]
           if f"v{conf_v}" != tag or f"v{cargo_v}" != tag:
-              sys.exit(f"版本号不一致：tag={tag}, tauri.conf.json=v{conf_v}, src-tauri/Cargo.toml=v{cargo_v}")
-          print(f"版本号一致：v{conf_v}")
+              sys.exit(f"version mismatch: tag={tag}, tauri.conf.json=v{conf_v}, src-tauri/Cargo.toml=v{cargo_v}")
+          print(f"version ok: v{conf_v}")
           PY
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
